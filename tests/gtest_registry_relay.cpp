@@ -451,3 +451,87 @@ TEST(ConcurrencyStress, MultiThreadedShardedRelayAndGuardRaceFree) {
     ash_ip_guard_destroy(&guard);
     ash_relay_destroy(&rt);
 }
+
+TEST(RegistryAndAuth, WolRegChecksOnlineOriginAndDisableClearsVerifier) {
+    ash_registry_cfg_t cfg;
+    std::memset(&cfg, 0, sizeof(cfg));
+    cfg.allow_v1_unauth = true;
+    cfg.host_ttl_us     = 60000000ULL;
+
+    ash_registry_t reg;
+    ASSERT_TRUE(ash_registry_init(&reg, 256u, &cfg));
+
+    ash_ep_t ep_b, ep_a, ep_other;
+    ASSERT_TRUE(ash_ep_parse("203.0.113.5:44100", 0u, &ep_b));
+    ASSERT_TRUE(ash_ep_parse("203.0.113.5:44101", 0u, &ep_a));
+    ASSERT_TRUE(ash_ep_parse("198.51.100.9:44102", 0u, &ep_other));
+
+    uint8_t tok[ASH_WOL_TOK_LEN];
+    uint8_t digest[ASH_SHA256_BYTES];
+    for (size_t i = 0u; i < ASH_WOL_TOK_LEN; ++i) tok[i] = (uint8_t)(0x40u + i);
+    ash_sha256(tok, sizeof(tok), digest);
+
+    ash_rdv1_msg_t reg_msg;
+    std::memset(&reg_msg, 0, sizeof(reg_msg));
+    reg_msg.type       = ASH_RDV1_REG;
+    reg_msg.host_flags = ASH_HF_WOL_OK;
+    std::strcpy(reg_msg.name, "wol-b");
+    reg_msg.ncand = 1u;
+    ASSERT_TRUE(ash_ep_parse("192.168.10.50:44100", 0u, &reg_msg.cand[0]));
+    ASSERT_EQ(ash_registry_on_reg_v1(&reg, &reg_msg, &ep_b, 0ULL, 1000000ULL, nullptr), ASH_STATUS_OK);
+
+    ash_rdv1_msg_t wreg;
+    std::memset(&wreg, 0, sizeof(wreg));
+    wreg.type        = ASH_RDV1_WOL_REG;
+    wreg.wol_enabled = 1u;
+    wreg.wol_prefix  = 24u;
+    std::strcpy(wreg.name, "wol-b");
+    std::memcpy(wreg.wol_verifier, digest, ASH_WOL_VERIFIER_LEN);
+
+    /* Wrong source endpoint or invalid prefix must fail */
+    EXPECT_FALSE(ash_registry_on_wol_reg(&reg, &wreg, &ep_other, 0ULL, 1000100ULL));
+    wreg.wol_prefix = 31u;
+    EXPECT_FALSE(ash_registry_on_wol_reg(&reg, &wreg, &ep_b, 0ULL, 1000200ULL));
+    wreg.wol_prefix = 24u;
+    ASSERT_TRUE(ash_registry_on_wol_reg(&reg, &wreg, &ep_b, 0ULL, 1000300ULL));
+
+    /* While target is online, WOL returns ALREADY_ONLINE */
+    ash_rdv1_msg_t wreq;
+    std::memset(&wreq, 0, sizeof(wreq));
+    wreq.type       = ASH_RDV1_WOL_REQ;
+    wreq.wol_prefix = 24u;
+    std::strcpy(wreq.name, "wol-b");
+    wreq.wol_ip[0] = 192u; wreq.wol_ip[1] = 168u; wreq.wol_ip[2] = 10u; wreq.wol_ip[3] = 50u;
+    std::memcpy(wreq.wol_tok, tok, ASH_WOL_TOK_LEN);
+    ash_wol_peer_t peers[ASH_WOL_MAX_PEERS];
+    uint8_t npeers = 0u;
+    EXPECT_EQ(ash_registry_handle_wol(&reg, &wreq, 2000000ULL, peers, &npeers), ASH_WOL_ALREADY_ONLINE);
+
+    /* Once target expires offline and no neighbor is online, returns NO_NEIGHBOR */
+    EXPECT_EQ(ash_registry_handle_wol(&reg, &wreq, 70000000ULL, peers, &npeers), ASH_WOL_NO_NEIGHBOR);
+
+    /* Register peer A on TCP 443 in same public IP + same subnet -> dispatched to A */
+    std::strcpy(reg_msg.name, "wol-a");
+    ASSERT_TRUE(ash_ep_parse("192.168.10.12:44100", 0u, &reg_msg.cand[0]));
+    ASSERT_EQ(ash_registry_on_reg_v1(&reg, &reg_msg, &ep_a, 77ULL, 70000000ULL, nullptr), ASH_STATUS_OK);
+    EXPECT_EQ(ash_registry_handle_wol(&reg, &wreq, 70000100ULL, peers, &npeers), ASH_WOL_DISPATCHED);
+    ASSERT_EQ(npeers, 1u);
+    EXPECT_EQ(peers[0].tcp_conn_id, 77ULL);
+
+    /* Target comes back online and disables WoL -> verifier cleared, WOL denied after offline */
+    std::strcpy(reg_msg.name, "wol-b");
+    reg_msg.host_flags = 0u;
+    ASSERT_TRUE(ash_ep_parse("192.168.10.50:44100", 0u, &reg_msg.cand[0]));
+    ASSERT_EQ(ash_registry_on_reg_v1(&reg, &reg_msg, &ep_b, 0ULL, 70000200ULL, nullptr), ASH_STATUS_OK);
+    wreg.wol_enabled = 0u;
+    wreg.wol_prefix  = 0u;
+    std::memset(wreg.wol_verifier, 0, sizeof(wreg.wol_verifier));
+    ASSERT_TRUE(ash_registry_on_wol_reg(&reg, &wreg, &ep_b, 0ULL, 70000300ULL));
+    EXPECT_EQ(ash_registry_handle_wol(&reg, &wreq, 140000000ULL, peers, &npeers), ASH_WOL_DISABLED_OR_UNAUTH);
+
+    /* Unknown target */
+    std::strcpy(wreq.name, "never-registered");
+    EXPECT_EQ(ash_registry_handle_wol(&reg, &wreq, 140000000ULL, peers, &npeers), ASH_WOL_UNKNOWN_TARGET);
+
+    ash_registry_destroy(&reg);
+}

@@ -79,8 +79,22 @@ static size_t get_ep_v2(const uint8_t *src, size_t rem, ash_ep_t *ep, bool allow
 
 /* ---------------- v1 Compatible Codec (adp_rdv) ---------------- */
 /* F1_HF: host_flags as a body byte; such messages carry no trailing extension.
- * F1_NONCE: the 8-byte ownership nonce as a body field. F1_OWN: may end with the ownership proof extension (REG only). */
-enum { F1_REQ = 1, F1_ST = 2, F1_NAME = 4, F1_CAND = 8, F1_HF = 16, F1_NONCE = 32, F1_OWN = 64 };
+ * F1_NONCE: the 8-byte ownership nonce as a body field. F1_OWN: may end with the ownership proof extension (REG only).
+ * F1_NOEXT: fixed-layout WoL messages that never carry the 0xE1 trailing extension. */
+enum {
+    F1_REQ   = 1,
+    F1_ST    = 2,
+    F1_NAME  = 4,
+    F1_CAND  = 8,
+    F1_HF    = 16,
+    F1_NONCE = 32,
+    F1_OWN   = 64,
+    F1_WREG  = 128,
+    F1_WREQ  = 256,
+    F1_WACK  = 512,
+    F1_WPUSH = 1024,
+    F1_NOEXT = 2048
+};
 
 static int rdv1_fields(uint8_t t) {
     switch (t) {
@@ -97,6 +111,11 @@ static int rdv1_fields(uint8_t t) {
     case ASH_RDV1_NAT_PEER:    return F1_ST | F1_CAND;
     case ASH_RDV1_PRESENCE:    return F1_REQ | F1_NAME;
     case ASH_RDV1_PRESENCE_OK: return F1_REQ | F1_HF;
+    case ASH_RDV1_WOL_REG:     return F1_REQ | F1_NAME | F1_WREG | F1_NOEXT;
+    case ASH_RDV1_WOL_REG_OK:  return F1_REQ | F1_NOEXT;
+    case ASH_RDV1_WOL_REQ:     return F1_REQ | F1_NAME | F1_WREQ | F1_NOEXT;
+    case ASH_RDV1_WOL_ACK:     return F1_REQ | F1_WACK | F1_NOEXT;
+    case ASH_RDV1_WOL_PUSH:    return F1_REQ | F1_WPUSH | F1_NOEXT;
     default:                   return 0;
     }
 }
@@ -138,11 +157,37 @@ size_t ash_rdv1_build(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m) {
     }
     if ((f & F1_HF) != 0) {
         b[n++] = m->host_flags;
-    } else if ((m->host_flags != 0u) || (m->relay_max_kbps != 0u)) {
+    } else if (((f & F1_NOEXT) == 0) && ((m->host_flags != 0u) || (m->relay_max_kbps != 0u))) {
         b[n]      = ASH_EXT_MAGIC;
         b[n + 1u] = m->host_flags;
         ash_put_be32(b + n + 2u, m->relay_max_kbps);
         n += 6u;
+    }
+    if ((f & F1_WREG) != 0) {
+        b[n++] = m->wol_enabled;
+        b[n++] = m->wol_prefix;
+        memcpy(b + n, m->wol_verifier, ASH_WOL_VERIFIER_LEN);
+        n += ASH_WOL_VERIFIER_LEN;
+    }
+    if ((f & F1_WREQ) != 0) {
+        memcpy(b + n, m->wol_mac, ASH_WOL_MAC_LEN);
+        n += ASH_WOL_MAC_LEN;
+        memcpy(b + n, m->wol_ip, ASH_WOL_IPV4_LEN);
+        n += ASH_WOL_IPV4_LEN;
+        b[n++] = m->wol_prefix;
+        memcpy(b + n, m->wol_tok, ASH_WOL_TOK_LEN);
+        n += ASH_WOL_TOK_LEN;
+    }
+    if ((f & F1_WACK) != 0) {
+        b[n++] = m->wol_status;
+        b[n++] = m->wol_relayed;
+    }
+    if ((f & F1_WPUSH) != 0) {
+        memcpy(b + n, m->wol_mac, ASH_WOL_MAC_LEN);
+        n += ASH_WOL_MAC_LEN;
+        memcpy(b + n, m->wol_ip, ASH_WOL_IPV4_LEN);
+        n += ASH_WOL_IPV4_LEN;
+        b[n++] = m->wol_prefix;
     }
     if ((f & F1_NONCE) != 0) {
         memcpy(b + n, m->own_nonce, ASH_OWN_NONCE_LEN);
@@ -252,10 +297,40 @@ bool ash_rdv1_parse(const uint8_t *buf, size_t len, ash_rdv1_msg_t *out) {
     if ((f & F1_HF) != 0) {
         if (o >= len) return false;
         out->host_flags = buf[o++];
-    } else if (((o + 6u) <= len) && (buf[o] == ASH_EXT_MAGIC)) {
+    } else if (((f & F1_NOEXT) == 0) && ((o + 6u) <= len) && (buf[o] == ASH_EXT_MAGIC)) {
         out->host_flags     = buf[o + 1u];
         out->relay_max_kbps = ash_get_be32(buf + o + 2u);
         o += 6u;
+    }
+    if ((f & F1_WREG) != 0) {
+        if ((o + 2u + ASH_WOL_VERIFIER_LEN) > len) return false;
+        out->wol_enabled = buf[o++];
+        out->wol_prefix  = buf[o++];
+        memcpy(out->wol_verifier, buf + o, ASH_WOL_VERIFIER_LEN);
+        o += ASH_WOL_VERIFIER_LEN;
+    }
+    if ((f & F1_WREQ) != 0) {
+        if ((o + ASH_WOL_MAC_LEN + ASH_WOL_IPV4_LEN + 1u + ASH_WOL_TOK_LEN) > len) return false;
+        memcpy(out->wol_mac, buf + o, ASH_WOL_MAC_LEN);
+        o += ASH_WOL_MAC_LEN;
+        memcpy(out->wol_ip, buf + o, ASH_WOL_IPV4_LEN);
+        o += ASH_WOL_IPV4_LEN;
+        out->wol_prefix = buf[o++];
+        memcpy(out->wol_tok, buf + o, ASH_WOL_TOK_LEN);
+        o += ASH_WOL_TOK_LEN;
+    }
+    if ((f & F1_WACK) != 0) {
+        if ((o + 2u) > len) return false;
+        out->wol_status  = buf[o++];
+        out->wol_relayed = buf[o++];
+    }
+    if ((f & F1_WPUSH) != 0) {
+        if ((o + ASH_WOL_MAC_LEN + ASH_WOL_IPV4_LEN + 1u) > len) return false;
+        memcpy(out->wol_mac, buf + o, ASH_WOL_MAC_LEN);
+        o += ASH_WOL_MAC_LEN;
+        memcpy(out->wol_ip, buf + o, ASH_WOL_IPV4_LEN);
+        o += ASH_WOL_IPV4_LEN;
+        out->wol_prefix = buf[o++];
     }
     if ((f & F1_NONCE) != 0) {
         if ((o + ASH_OWN_NONCE_LEN) > len) return false;

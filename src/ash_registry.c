@@ -552,6 +552,157 @@ void ash_registry_sweep_step(ash_registry_t *reg, uint64_t now_us) {
     }
 }
 
+#define ASH_WOL_RATE_WINDOW_US 60000000ULL
+#define ASH_WOL_RATE_MAX       3u
+
+static bool wol_is_private_ipv4(const uint8_t ip[ASH_WOL_IPV4_LEN]) {
+    if (ip[0] == 10u) return true;
+    if ((ip[0] == 172u) && (ip[1] >= 16u) && (ip[1] <= 31u)) return true;
+    if ((ip[0] == 192u) && (ip[1] == 168u)) return true;
+    if ((ip[0] == 100u) && (ip[1] >= 64u) && (ip[1] <= 127u)) return true;
+    return false;
+}
+
+static uint32_t wol_prefix_mask(uint8_t prefix_len) {
+    if ((prefix_len < 8u) || (prefix_len > 30u)) return 0u;
+    return (uint32_t)(0xFFFFFFFFu << (32u - (uint32_t)prefix_len));
+}
+
+static bool wol_same_subnet(const ash_ep_t *cand, const uint8_t lan_ip[ASH_WOL_IPV4_LEN], uint32_t mask) {
+    if ((cand == NULL) || (cand->fam != 4u) || (mask == 0u)) return false;
+    if (!wol_is_private_ipv4(cand->ip)) return false;
+    return (ash_get_be32(cand->ip) & mask) == (ash_get_be32(lan_ip) & mask);
+}
+
+bool ash_registry_on_wol_reg(ash_registry_t *reg,
+                             const ash_rdv1_msg_t *m,
+                             const ash_ep_t *from,
+                             uint64_t tcp_conn_id,
+                             uint64_t now_us) {
+    if ((reg == NULL) || (m == NULL) || (from == NULL) || (m->name[0] == '\0')) return false;
+    if ((m->wol_enabled != 0u) && ((m->wol_prefix < 8u) || (m->wol_prefix > 30u))) return false;
+
+    uint64_t h = hash_device_name(reg->sip_key, m->name);
+    ash_reg_shard_t *sh = &reg->shards[(uint32_t)(h & (ASH_REG_SHARDS - 1u))];
+
+    bool ok = false;
+    ash_mutex_lock(&sh->mu);
+    ash_host_entry_t *e = shard_find_or_insert(sh, h, m->name, now_us, reg->cfg.host_ttl_us, false);
+    if ((e != NULL) && host_is_alive(e, now_us, reg->cfg.host_ttl_us) &&
+        ash_ep_eq(&e->obs, from) && (e->tcp_conn_id == tcp_conn_id)) {
+        if (m->wol_enabled == 0u) {
+            e->wol_enabled = 0u;
+            e->wol_prefix  = 0u;
+            memset(e->wol_verifier, 0, sizeof(e->wol_verifier));
+        } else {
+            e->wol_enabled = 1u;
+            e->wol_prefix  = m->wol_prefix;
+            memcpy(e->wol_verifier, m->wol_verifier, ASH_WOL_VERIFIER_LEN);
+        }
+        ok = true;
+    }
+    ash_mutex_unlock(&sh->mu);
+    return ok;
+}
+
+ash_wol_status_t ash_registry_handle_wol(ash_registry_t *reg,
+                                         const ash_rdv1_msg_t *m,
+                                         uint64_t now_us,
+                                         ash_wol_peer_t out_peers[ASH_WOL_MAX_PEERS],
+                                         uint8_t *out_peer_count) {
+    if (out_peer_count != NULL) *out_peer_count = 0u;
+    if ((reg == NULL) || (m == NULL) || (m->name[0] == '\0')) return ASH_WOL_UNKNOWN_TARGET;
+
+    uint8_t tok_hash[ASH_SHA256_BYTES];
+    ash_sha256(m->wol_tok, ASH_WOL_TOK_LEN, tok_hash);
+
+    uint64_t h = hash_device_name(reg->sip_key, m->name);
+    ash_reg_shard_t *sh = &reg->shards[(uint32_t)(h & (ASH_REG_SHARDS - 1u))];
+
+    ash_ep_t target_obs;
+    memset(&target_obs, 0, sizeof(target_obs));
+    uint32_t mask = 0u;
+
+    ash_mutex_lock(&sh->mu);
+    ash_host_entry_t *e = shard_find_or_insert(sh, h, m->name, now_us, reg->cfg.host_ttl_us, false);
+    if (e == NULL) {
+        ash_mutex_unlock(&sh->mu);
+        ash_secure_zero(tok_hash, sizeof(tok_hash));
+        return ASH_WOL_UNKNOWN_TARGET;
+    }
+    if (host_is_alive(e, now_us, reg->cfg.host_ttl_us)) {
+        ash_mutex_unlock(&sh->mu);
+        ash_secure_zero(tok_hash, sizeof(tok_hash));
+        return ASH_WOL_ALREADY_ONLINE;
+    }
+
+    bool auth_ok = (e->wol_enabled != 0u) &&
+                   (e->wol_prefix >= 8u) && (e->wol_prefix <= 30u) &&
+                   (m->wol_prefix == e->wol_prefix) &&
+                   wol_is_private_ipv4(m->wol_ip) &&
+                   ash_ct_equal(tok_hash, e->wol_verifier, ASH_WOL_VERIFIER_LEN);
+    if (auth_ok) {
+        mask = wol_prefix_mask(e->wol_prefix);
+        bool target_cand_match = false;
+        for (uint8_t i = 0u; i < e->ncand; ++i) {
+            if (wol_same_subnet(&e->cand[i], m->wol_ip, mask)) {
+                target_cand_match = true;
+                break;
+            }
+        }
+        auth_ok = target_cand_match;
+    }
+    ash_secure_zero(tok_hash, sizeof(tok_hash));
+    if (!auth_ok) {
+        ash_mutex_unlock(&sh->mu);
+        return ASH_WOL_DISABLED_OR_UNAUTH;
+    }
+
+    if ((e->wol_win_us == 0ULL) || (now_us < e->wol_win_us) ||
+        ((now_us - e->wol_win_us) >= ASH_WOL_RATE_WINDOW_US)) {
+        e->wol_win_us  = now_us;
+        e->wol_req_cnt = 0u;
+    }
+    if (e->wol_req_cnt >= ASH_WOL_RATE_MAX) {
+        ash_mutex_unlock(&sh->mu);
+        return ASH_WOL_RATE_LIMITED;
+    }
+    e->wol_req_cnt++;
+    target_obs = e->obs;
+    ash_mutex_unlock(&sh->mu);
+
+    uint8_t found = 0u;
+    for (uint32_t s = 0u; (s < ASH_REG_SHARDS) && (found < ASH_WOL_MAX_PEERS); ++s) {
+        ash_reg_shard_t *psh = &reg->shards[s];
+        ash_mutex_lock(&psh->mu);
+        for (uint32_t i = 0u; (i < psh->cap) && (found < ASH_WOL_MAX_PEERS); ++i) {
+            const ash_host_entry_t *p = &psh->slots[i];
+            if (!host_is_alive(p, now_us, reg->cfg.host_ttl_us)) continue;
+            if ((p->host_flags & ASH_HF_WOL_OK) == 0u) continue;
+            if ((p->hash == h) && (strcmp(p->name, m->name) == 0)) continue;
+            if (!ash_ep_same_ip(&p->obs, &target_obs)) continue;
+            bool sub_ok = false;
+            for (uint8_t c = 0u; c < p->ncand; ++c) {
+                if (wol_same_subnet(&p->cand[c], m->wol_ip, mask)) {
+                    sub_ok = true;
+                    break;
+                }
+            }
+            if (sub_ok && (out_peers != NULL)) {
+                out_peers[found].obs         = p->obs;
+                out_peers[found].tcp_conn_id = p->tcp_conn_id;
+                found++;
+            } else if (sub_ok) {
+                found++;
+            }
+        }
+        ash_mutex_unlock(&psh->mu);
+    }
+
+    if (out_peer_count != NULL) *out_peer_count = found;
+    return (found > 0u) ? ASH_WOL_DISPATCHED : ASH_WOL_NO_NEIGHBOR;
+}
+
 void ash_registry_upsert_node(ash_registry_t *reg, const ash_msg_node_hb_t *hb, uint64_t now_us) {
     ash_mutex_lock(&reg->nodes_mu);
     ash_relay_node_t *slot = NULL;

@@ -441,3 +441,121 @@ TEST(WireCodec, V2AuthLicenseTicketAndTcp443Framing) {
     EXPECT_EQ(tls_mode, ASH_TCP_FRAME_TLS_APP);
     EXPECT_EQ(pl_len, r2_len);
 }
+
+TEST(WireCodec, V1WolCapabilityAndMessagesKeepRegUntouchedAndStayAntiAmplificationSafe) {
+    /* 1. Standard REG carries no unknown 0xE3 trailing bytes; unknown trailing tag is rejected (old-server compatibility) */
+    ash_rdv1_msg_t reg;
+    std::memset(&reg, 0, sizeof(reg));
+    reg.type       = ASH_RDV1_REG;
+    reg.host_flags = ASH_HF_DTLS_READY | ASH_HF_CAP_OK | ASH_HF_WOL_OK;
+    std::strcpy(reg.name, "482913557");
+    reg.ncand = 1u;
+    ASSERT_TRUE(ash_ep_parse("192.168.10.50:44100", 0u, &reg.cand[0]));
+
+    uint8_t wire[128];
+    size_t reg_len = ash_rdv1_build(wire, sizeof(wire), &reg);
+    ASSERT_GT(reg_len, 0u);
+    ash_rdv1_msg_t parsed;
+    ASSERT_TRUE(ash_rdv1_parse(wire, reg_len, &parsed));
+    EXPECT_EQ(parsed.host_flags, reg.host_flags);
+
+    uint8_t bad_reg[136];
+    std::memcpy(bad_reg, wire, reg_len);
+    bad_reg[reg_len]      = 0xE3u;
+    bad_reg[reg_len + 1u] = 0x01u;
+    EXPECT_FALSE(ash_rdv1_parse(bad_reg, reg_len + 2u, &parsed));
+
+    /* 2. REG_OK advertises ASH_SRVF_WOL via 0xE1 */
+    ash_rdv1_msg_t reg_ok;
+    std::memset(&reg_ok, 0, sizeof(reg_ok));
+    reg_ok.type       = ASH_RDV1_REG_OK;
+    reg_ok.host_flags = ASH_SRVF_WOL;
+    reg_ok.ncand      = 1u;
+    ASSERT_TRUE(ash_ep_parse("203.0.113.5:44100", 0u, &reg_ok.cand[0]));
+    size_t ok_len = ash_rdv1_build(wire, sizeof(wire), &reg_ok);
+    ASSERT_GT(ok_len, 0u);
+    ASSERT_LE(ok_len, reg_len);
+    ASSERT_TRUE(ash_rdv1_parse(wire, ok_len, &parsed));
+    EXPECT_EQ((uint32_t)(parsed.host_flags & ASH_SRVF_WOL), (uint32_t)ASH_SRVF_WOL);
+
+    /* 3. WOL_REG (>= 34 B for 9-digit) -> WOL_REG_OK (fixed 6 B) */
+    ash_rdv1_msg_t wreg;
+    std::memset(&wreg, 0, sizeof(wreg));
+    wreg.type        = ASH_RDV1_WOL_REG;
+    wreg.req         = 0x11223344u;
+    wreg.wol_enabled = 1u;
+    wreg.wol_prefix  = 24u;
+    std::strcpy(wreg.name, "482913557");
+    for (size_t i = 0u; i < ASH_WOL_VERIFIER_LEN; ++i) wreg.wol_verifier[i] = (uint8_t)(0xA0u + i);
+    size_t wreg_len = ash_rdv1_build(wire, sizeof(wire), &wreg);
+    ASSERT_EQ(wreg_len, 34u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wreg_len, &parsed));
+    EXPECT_EQ(parsed.type, ASH_RDV1_WOL_REG);
+    EXPECT_EQ(parsed.req, wreg.req);
+    EXPECT_STREQ(parsed.name, "482913557");
+    EXPECT_EQ(parsed.wol_enabled, 1u);
+    EXPECT_EQ(parsed.wol_prefix, 24u);
+    EXPECT_EQ(std::memcmp(parsed.wol_verifier, wreg.wol_verifier, ASH_WOL_VERIFIER_LEN), 0);
+    EXPECT_FALSE(ash_rdv1_parse(wire, wreg_len - 1u, &parsed));
+
+    ash_rdv1_msg_t wreg_ok;
+    std::memset(&wreg_ok, 0, sizeof(wreg_ok));
+    wreg_ok.type = ASH_RDV1_WOL_REG_OK;
+    wreg_ok.req  = wreg.req;
+    size_t wreg_ok_len = ash_rdv1_build(wire, sizeof(wire), &wreg_ok);
+    ASSERT_EQ(wreg_ok_len, 6u);
+    EXPECT_LT(wreg_ok_len, wreg_len);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wreg_ok_len, &parsed));
+    EXPECT_EQ(parsed.req, wreg.req);
+    /* Fixed WoL replies reject trailing 0xE1 extensions */
+    wire[wreg_ok_len] = ASH_EXT_MAGIC;
+    std::memset(wire + wreg_ok_len + 1u, 0, 5u);
+    EXPECT_FALSE(ash_rdv1_parse(wire, wreg_ok_len + 6u, &parsed));
+
+    /* 4. WOL_REQ (>= 43 B for 9-digit) -> WOL_ACK (fixed 8 B), WOL_PUSH (fixed 17 B) */
+    ash_rdv1_msg_t wreq;
+    std::memset(&wreq, 0, sizeof(wreq));
+    wreq.type       = ASH_RDV1_WOL_REQ;
+    wreq.req        = 0x55667788u;
+    wreq.wol_prefix = 24u;
+    std::strcpy(wreq.name, "482913557");
+    const uint8_t mac[6] = { 0xAAu, 0xBBu, 0xCCu, 0x11u, 0x22u, 0x33u };
+    const uint8_t ip[4]  = { 192u, 168u, 10u, 50u };
+    std::memcpy(wreq.wol_mac, mac, 6u);
+    std::memcpy(wreq.wol_ip, ip, 4u);
+    for (size_t i = 0u; i < ASH_WOL_TOK_LEN; ++i) wreq.wol_tok[i] = (uint8_t)(0x20u + i);
+    size_t wreq_len = ash_rdv1_build(wire, sizeof(wire), &wreq);
+    ASSERT_EQ(wreq_len, 43u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wreq_len, &parsed));
+    EXPECT_EQ(std::memcmp(parsed.wol_mac, mac, 6u), 0);
+    EXPECT_EQ(std::memcmp(parsed.wol_ip, ip, 4u), 0);
+    EXPECT_EQ(parsed.wol_prefix, 24u);
+    EXPECT_EQ(std::memcmp(parsed.wol_tok, wreq.wol_tok, ASH_WOL_TOK_LEN), 0);
+
+    ash_rdv1_msg_t wack;
+    std::memset(&wack, 0, sizeof(wack));
+    wack.type        = ASH_RDV1_WOL_ACK;
+    wack.req         = wreq.req;
+    wack.wol_status  = ASH_WOL_DISPATCHED;
+    wack.wol_relayed = 2u;
+    size_t wack_len = ash_rdv1_build(wire, sizeof(wire), &wack);
+    ASSERT_EQ(wack_len, 8u);
+    EXPECT_LT(wack_len, wreq_len);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wack_len, &parsed));
+    EXPECT_EQ(parsed.wol_status, (uint8_t)ASH_WOL_DISPATCHED);
+    EXPECT_EQ(parsed.wol_relayed, 2u);
+
+    ash_rdv1_msg_t wpush;
+    std::memset(&wpush, 0, sizeof(wpush));
+    wpush.type       = ASH_RDV1_WOL_PUSH;
+    wpush.req        = wreq.req;
+    wpush.wol_prefix = 24u;
+    std::memcpy(wpush.wol_mac, mac, 6u);
+    std::memcpy(wpush.wol_ip, ip, 4u);
+    size_t wpush_len = ash_rdv1_build(wire, sizeof(wire), &wpush);
+    ASSERT_EQ(wpush_len, 17u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wpush_len, &parsed));
+    EXPECT_EQ(std::memcmp(parsed.wol_mac, mac, 6u), 0);
+    EXPECT_EQ(std::memcmp(parsed.wol_ip, ip, 4u), 0);
+    EXPECT_EQ(parsed.wol_prefix, 24u);
+}
