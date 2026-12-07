@@ -202,12 +202,53 @@ typedef struct {
     uint64_t  version;
     uint64_t  sync_seq;
     bool      deleted;
+    uint64_t  deleted_at_ms;
     uint64_t  updated_at_ms;
     char      updated_by_device[ASH_ACC_DEV_ID_MAX];
     char      last_mutation_id[ASH_SYNC_CLIENT_MUT_MAX];
     uint16_t  ct_len;
     uint8_t  *ct;
 } ash_sync_sec_slot_t;
+
+typedef struct {
+    uint8_t  secret_id[ASH_ACC_ID_BYTES];
+    uint32_t sec_key_epoch;
+    uint64_t version;
+    uint64_t sync_seq;
+    bool     deleted;
+    uint64_t updated_at_ms;
+    char     updated_by_device[ASH_ACC_DEV_ID_MAX];
+    uint16_t ct_len;
+    uint8_t  ct[ASH_SYNC_SEC_CT_MAX];
+} ash_sync_sec_view_t;
+
+typedef struct {
+    bool          configured;
+    uint32_t      sec_key_epoch;
+    ash_acc_kdf_t kdf;
+    uint16_t      pass_env_len;
+    uint8_t       pass_env[ASH_ACC_ENV_MAX];
+    uint16_t      rec_env_len;
+    uint8_t       rec_env[ASH_ACC_ENV_MAX];
+} ash_sync_sec_env_view_t;
+
+typedef struct {
+    uint8_t        secret_id[ASH_ACC_ID_BYTES];
+    uint32_t       key_epoch;
+    uint64_t       base_version;
+    bool           deleted;
+    uint16_t       ct_len;
+    const uint8_t *ct;
+} ash_sync_sec_rotate_item_t;
+
+typedef struct {
+    ash_sync_conflict_kind_t conflict_kind;
+    uint64_t                 version;
+    uint64_t                 sync_seq;
+    uint32_t                 current_sec_epoch;
+    bool                     has_server_record;
+    ash_sync_sec_view_t      server_record;
+} ash_sync_sec_put_result_t;
 
 typedef bool (*ash_acc_send_otp_fn)(const char *email,
                                     ash_acc_otp_purpose_t purpose,
@@ -385,6 +426,64 @@ ash_acc_err_t ash_account_put_device(ash_account_svc_t *svc,
                                      const uint8_t *ct,
                                      uint16_t ct_len,
                                      ash_sync_dev_put_result_t *out_res,
+                                     ash_acc_err_detail_t *detail);
+
+/* D1-03 Secrets Blind-Sync Endpoints */
+ash_acc_err_t ash_account_get_secrets_envelope(ash_account_svc_t *svc,
+                                               const char *access_token,
+                                               ash_sync_sec_env_view_t *out_env,
+                                               ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_put_secrets_envelope(ash_account_svc_t *svc,
+                                               const char *access_token,
+                                               uint32_t new_sec_key_epoch,
+                                               bool has_expected_epoch,
+                                               uint32_t expected_epoch,
+                                               const ash_acc_kdf_t *kdf,
+                                               const uint8_t *pass_env,
+                                               uint16_t pass_env_len,
+                                               const uint8_t *rec_env,
+                                               uint16_t rec_env_len,
+                                               const uint8_t new_proof_verifier[ASH_ACC_VERIFIER_LEN],
+                                               bool has_old_proof,
+                                               const uint8_t old_proof_key[ASH_ACC_VERIFIER_LEN],
+                                               const uint8_t proof_hmac[ASH_ACC_VERIFIER_LEN],
+                                               const ash_sync_sec_rotate_item_t *rotated_items,
+                                               size_t rotated_count,
+                                               uint32_t *out_sec_epoch,
+                                               ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_clear_secrets(ash_account_svc_t *svc,
+                                        const char *client_ip,
+                                        const char *access_token,
+                                        const uint8_t auth_verifier[ASH_ACC_VERIFIER_LEN],
+                                        ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_pull_secrets(ash_account_svc_t *svc,
+                                       const char *access_token,
+                                       uint64_t since_seq,
+                                       uint32_t limit,
+                                       uint32_t *out_sec_key_epoch,
+                                       uint64_t *out_server_seq,
+                                       uint64_t *out_min_retained_seq,
+                                       bool *out_has_more,
+                                       ash_sync_sec_view_t *out_items,
+                                       size_t max_items,
+                                       size_t *out_count,
+                                       ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_put_secret(ash_account_svc_t *svc,
+                                     const char *access_token,
+                                     const uint8_t secret_id[ASH_ACC_ID_BYTES],
+                                     uint64_t base_version,
+                                     bool has_if_match,
+                                     uint64_t if_match_version,
+                                     const char *client_mutation_id,
+                                     uint32_t key_epoch,
+                                     bool deleted,
+                                     const uint8_t *ct,
+                                     uint16_t ct_len,
+                                     ash_sync_sec_put_result_t *out_res,
                                      ash_acc_err_detail_t *detail);
 
 /* Sync slot helpers (shared with D1-02 / D1-03 / X-03 and snapshot verification tests) */

@@ -843,6 +843,12 @@ static void send_acc_error(ash_sock_t s, ash_acc_err_t err, const ash_acc_err_de
     case ASH_ACC_ERR_CURRENT_PASSWORD_WRONG:
         send_json_error(s, 401, "Unauthorized", "current_password_wrong", "Wrong current password", detail);
         break;
+    case ASH_ACC_ERR_PROOF_INVALID:
+        send_json_error(s, 401, "Unauthorized", "proof_invalid", "Invalid secrets proof", detail);
+        break;
+    case ASH_ACC_ERR_WRONG_PASSWORD:
+        send_json_error(s, 401, "Unauthorized", "wrong_password", "Wrong account password", detail);
+        break;
     case ASH_ACC_ERR_TOKEN_EXPIRED:
         send_json_error(s, 401, "Unauthorized", "token_expired", "Access token expired", detail);
         break;
@@ -1123,6 +1129,28 @@ static void append_sync_dev_view_json(hbuf_t *b, const ash_sync_dev_view_t *v) {
     hbuf_puts(b, "}");
 }
 
+static void append_sync_sec_view_json(hbuf_t *b, const ash_sync_sec_view_t *v) {
+    char hex_id[33];
+    ash_hex_encode(v->secret_id, ASH_ACC_ID_BYTES, hex_id);
+    hbuf_puts(b, "{\"secret_id\":");
+    hbuf_put_json_str(b, hex_id);
+    hbuf_puts(b, ",\"key_epoch\":");
+    hbuf_put_u64(b, v->sec_key_epoch);
+    hbuf_puts(b, ",\"version\":");
+    hbuf_put_u64(b, v->version);
+    hbuf_puts(b, ",\"sync_seq\":");
+    hbuf_put_u64(b, v->sync_seq);
+    hbuf_puts(b, ",\"deleted\":");
+    hbuf_puts(b, v->deleted ? "true" : "false");
+    hbuf_puts(b, ",\"updated_at_ms\":");
+    hbuf_put_u64(b, v->updated_at_ms);
+    hbuf_puts(b, ",\"updated_by_device\":");
+    hbuf_put_json_str(b, v->updated_by_device);
+    hbuf_puts(b, ",\"ciphertext_b64\":");
+    hbuf_put_b64(b, v->ct, v->ct_len);
+    hbuf_puts(b, "}");
+}
+
 /* ---------------- Route Dispatch ---------------- */
 
 static void handle_account_request(ash_http_account_t *srv,
@@ -1136,6 +1164,364 @@ static void handle_account_request(ash_http_account_t *srv,
                                    uint64_t if_match_ver,
                                    const char *body,
                                    size_t body_len) {
+    if ((strcmp(method, "GET") == 0) && (strcmp(path, "/api/v1/sync/secrets/envelope") == 0)) {
+        ash_sync_sec_env_view_t *env = (ash_sync_sec_env_view_t *)calloc(1u, sizeof(*env));
+        if (env == NULL) {
+            send_json_error(sock, 500, "Internal Server Error", "storage_error", "Out of memory", NULL);
+            return;
+        }
+        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_err_t err = ash_account_get_secrets_envelope(srv->cfg.acc_svc, bearer, env, &detail);
+        if (err == ASH_ACC_ERR_NOT_FOUND) {
+            hbuf_t b = { 0 };
+            hbuf_puts(&b, "{\"error\":\"not_configured\",\"configured\":false,\"current_sec_key_epoch\":");
+            hbuf_put_u64(&b, env->sec_key_epoch);
+            hbuf_puts(&b, "}");
+            free(env);
+            if (!b.oom && (b.data != NULL)) {
+                send_http_response(sock, 404, "Not Found", "application/json; charset=utf-8", b.data, b.len);
+            }
+            hbuf_free(&b);
+            return;
+        }
+        if (err != ASH_ACC_OK) {
+            free(env);
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+        hbuf_t b = { 0 };
+        hbuf_puts(&b, "{\"configured\":true,\"sec_key_epoch\":");
+        hbuf_put_u64(&b, env->sec_key_epoch);
+        hbuf_puts(&b, ",\"kdf\":{\"alg\":\"argon2id\",\"salt\":");
+        hbuf_put_b64(&b, env->kdf.salt, ASH_ACC_KDF_SALT_LEN);
+        hbuf_puts(&b, ",\"m\":");
+        hbuf_put_u64(&b, env->kdf.m_kib);
+        hbuf_puts(&b, ",\"m_kib\":");
+        hbuf_put_u64(&b, env->kdf.m_kib);
+        hbuf_puts(&b, ",\"t\":");
+        hbuf_put_u64(&b, env->kdf.t);
+        hbuf_puts(&b, ",\"p\":");
+        hbuf_put_u64(&b, env->kdf.p);
+        hbuf_puts(&b, ",\"ver\":1},\"passphrase_envelope\":");
+        hbuf_put_b64(&b, env->pass_env, env->pass_env_len);
+        hbuf_puts(&b, ",\"recovery_envelope\":");
+        hbuf_put_b64(&b, env->rec_env, env->rec_env_len);
+        hbuf_puts(&b, "}");
+        free(env);
+        send_json_ok(sock, &b);
+        hbuf_free(&b);
+        return;
+    }
+
+    if ((strcmp(method, "PUT") == 0) && (strcmp(path, "/api/v1/sync/secrets/envelope") == 0)) {
+        jdoc_t sdoc = { 0 };
+        if ((body_len == 0u) || !jdoc_parse(&sdoc, body, body_len) || (sdoc.nodes[0].type != J_OBJ)) {
+            jdoc_free(&sdoc);
+            send_json_error(sock, 400, "Bad Request", "invalid_json", "Malformed JSON body", NULL);
+            return;
+        }
+        uint32_t new_epoch = 0u, exp_epoch = 0u;
+        bool has_exp_epoch = jobj_get_u32(&sdoc, 0u, "expected_epoch", &exp_epoch);
+        const char *pass_b64  = jobj_get_str(&sdoc, 0u, "passphrase_envelope");
+        const char *rec_b64   = jobj_get_str(&sdoc, 0u, "recovery_envelope");
+        const char *ver_b64   = jobj_get_str(&sdoc, 0u, "new_sec_proof_verifier");
+        const char *old_k_b64 = jobj_get_str(&sdoc, 0u, "old_sec_proof_key");
+        const char *hmac_b64  = jobj_get_str(&sdoc, 0u, "sec_proof_hmac");
+
+        ash_acc_kdf_t kdf = { 0 };
+        uint8_t pass_env[ASH_ACC_ENV_MAX], rec_env[ASH_ACC_ENV_MAX];
+        size_t pass_len = 0u, rec_len = 0u;
+        uint8_t new_ver[ASH_ACC_VERIFIER_LEN], old_key[ASH_ACC_VERIFIER_LEN], proof_hmac[ASH_ACC_VERIFIER_LEN];
+        bool has_old_proof = false;
+
+        bool ok = jobj_get_u32(&sdoc, 0u, "sec_key_epoch", &new_epoch) &&
+                  extract_kdf(&sdoc, jobj_get(&sdoc, 0u, "kdf"), &kdf) &&
+                  (pass_b64 != NULL) && ash_http_base64_decode(pass_b64, pass_env, sizeof(pass_env), &pass_len) && (pass_len > 0u) &&
+                  (rec_b64 != NULL) && ash_http_base64_decode(rec_b64, rec_env, sizeof(rec_env), &rec_len) && (rec_len > 0u) &&
+                  (ver_b64 != NULL) && ash_base64_decode_exact(ver_b64, new_ver, sizeof(new_ver));
+
+        if (ok && (old_k_b64 != NULL) && (hmac_b64 != NULL)) {
+            if (ash_base64_decode_exact(old_k_b64, old_key, sizeof(old_key)) &&
+                ash_base64_decode_exact(hmac_b64, proof_hmac, sizeof(proof_hmac))) {
+                has_old_proof = true;
+            } else {
+                ok = false;
+            }
+        }
+
+        ash_sync_sec_rotate_item_t *ritems = NULL;
+        uint8_t **rct_bufs = NULL;
+        size_t rcnt = 0u;
+        size_t items_idx = jobj_get(&sdoc, 0u, "items");
+        if (ok && (items_idx != SIZE_MAX)) {
+            if (sdoc.nodes[items_idx].type != J_ARR) {
+                ok = false;
+            } else {
+                size_t cur_it = sdoc.nodes[items_idx].first_child;
+                while (cur_it != SIZE_MAX) {
+                    rcnt++;
+                    if (rcnt > ASH_SYNC_SEC_MAX_ITEMS) { ok = false; break; }
+                    cur_it = sdoc.nodes[cur_it].next_sibling;
+                }
+                if (ok && (rcnt > 0u)) {
+                    ritems   = (ash_sync_sec_rotate_item_t *)calloc(rcnt, sizeof(*ritems));
+                    rct_bufs = (uint8_t **)calloc(rcnt, sizeof(uint8_t *));
+                    if ((ritems == NULL) || (rct_bufs == NULL)) {
+                        ok = false;
+                    } else {
+                        size_t idx = 0u;
+                        cur_it = sdoc.nodes[items_idx].first_child;
+                        while ((cur_it != SIZE_MAX) && ok) {
+                            if (sdoc.nodes[cur_it].type != J_OBJ) { ok = false; break; }
+                            const char *sid_hex = jobj_get_str(&sdoc, cur_it, "secret_id");
+                            const char *ct_b64  = jobj_get_str(&sdoc, cur_it, "ciphertext_b64");
+                            rct_bufs[idx] = (uint8_t *)malloc(ASH_SYNC_SEC_CT_MAX);
+                            size_t rct_len = 0u;
+                            if ((rct_bufs[idx] == NULL) || (sid_hex == NULL) || (strlen(sid_hex) != 32u) ||
+                                !ash_hex_decode(sid_hex, ritems[idx].secret_id, ASH_ACC_ID_BYTES) ||
+                                (ct_b64 == NULL) || !ash_http_base64_decode(ct_b64, rct_bufs[idx], ASH_SYNC_SEC_CT_MAX, &rct_len) ||
+                                (rct_len == 0u)) {
+                                ok = false;
+                                break;
+                            }
+                            (void)jobj_get_u32(&sdoc, cur_it, "key_epoch", &ritems[idx].key_epoch);
+                            (void)jobj_get_u64(&sdoc, cur_it, "base_version", &ritems[idx].base_version);
+                            ritems[idx].deleted = jobj_get_bool(&sdoc, cur_it, "deleted", false);
+                            ritems[idx].ct_len  = (uint16_t)rct_len;
+                            ritems[idx].ct      = rct_bufs[idx];
+                            idx++;
+                            cur_it = sdoc.nodes[cur_it].next_sibling;
+                        }
+                    }
+                }
+            }
+        }
+        jdoc_free(&sdoc);
+
+        ash_acc_err_detail_t detail = { 0 };
+        uint32_t out_epoch = 0u;
+        ash_acc_err_t err = ok
+            ? ash_account_put_secrets_envelope(srv->cfg.acc_svc, bearer, new_epoch, has_exp_epoch, exp_epoch,
+                                               &kdf, pass_env, (uint16_t)pass_len, rec_env, (uint16_t)rec_len,
+                                               new_ver, has_old_proof, old_key, proof_hmac,
+                                               ritems, rcnt, &out_epoch, &detail)
+            : ASH_ACC_ERR_INVALID_ARG;
+
+        if (rct_bufs != NULL) {
+            for (size_t i = 0u; i < rcnt; ++i) free(rct_bufs[i]);
+            free(rct_bufs);
+        }
+        free(ritems);
+        ash_secure_zero(old_key, sizeof(old_key));
+        ash_secure_zero(proof_hmac, sizeof(proof_hmac));
+
+        if (!ok) {
+            send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
+            return;
+        }
+        if (err == ASH_ACC_ERR_CONFLICT) {
+            hbuf_t b = { 0 };
+            hbuf_puts(&b, "{\"error\":\"epoch_mismatch\",\"message\":\"Secrets key epoch mismatch\",\"current_sec_key_epoch\":");
+            hbuf_put_u64(&b, out_epoch);
+            hbuf_puts(&b, "}");
+            if (!b.oom && (b.data != NULL)) {
+                send_http_response(sock, 409, "Conflict", "application/json; charset=utf-8", b.data, b.len);
+            }
+            hbuf_free(&b);
+            return;
+        }
+        if (err != ASH_ACC_OK) {
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+        hbuf_t b = { 0 };
+        hbuf_puts(&b, "{\"sec_key_epoch\":");
+        hbuf_put_u64(&b, out_epoch);
+        hbuf_puts(&b, "}");
+        send_json_ok(sock, &b);
+        hbuf_free(&b);
+        return;
+    }
+
+    if ((strcmp(method, "DELETE") == 0) && (strcmp(path, "/api/v1/sync/secrets") == 0)) {
+        jdoc_t sdoc = { 0 };
+        if ((body_len == 0u) || !jdoc_parse(&sdoc, body, body_len) || (sdoc.nodes[0].type != J_OBJ)) {
+            jdoc_free(&sdoc);
+            send_json_error(sock, 401, "Unauthorized", "wrong_password", "Account password required", NULL);
+            return;
+        }
+        const char *ver_b64 = jobj_get_str(&sdoc, 0u, "auth_verifier");
+        uint8_t verifier[ASH_ACC_VERIFIER_LEN];
+        bool ok = (ver_b64 != NULL) && ash_base64_decode_exact(ver_b64, verifier, sizeof(verifier));
+        jdoc_free(&sdoc);
+        if (!ok) {
+            ash_secure_zero(verifier, sizeof(verifier));
+            send_json_error(sock, 401, "Unauthorized", "wrong_password", "Wrong account password", NULL);
+            return;
+        }
+        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_err_t err = ash_account_clear_secrets(srv->cfg.acc_svc, client_ip, bearer, verifier, &detail);
+        ash_secure_zero(verifier, sizeof(verifier));
+        if (err != ASH_ACC_OK) {
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+        static const char k_ok[] = "{\"ok\":true}";
+        send_http_response(sock, 200, "OK", "application/json; charset=utf-8", k_ok, sizeof(k_ok) - 1u);
+        return;
+    }
+
+    if ((strcmp(method, "GET") == 0) && (strcmp(path, "/api/v1/sync/secrets") == 0)) {
+        uint64_t since_seq = 0ULL;
+        uint64_t lim64 = 256ULL;
+        (void)query_get_u64(query, "since_seq", &since_seq);
+        (void)query_get_u64(query, "limit", &lim64);
+        if (lim64 == 0ULL) lim64 = 1ULL;
+        if (lim64 > 256ULL) lim64 = 256ULL;
+        uint32_t lim = (uint32_t)lim64;
+
+        ash_sync_sec_view_t *items = (ash_sync_sec_view_t *)calloc(lim, sizeof(ash_sync_sec_view_t));
+        if (items == NULL) {
+            send_json_error(sock, 500, "Internal Server Error", "storage_error", "Out of memory", NULL);
+            return;
+        }
+        uint32_t sec_epoch = 0u;
+        uint64_t srv_seq = 0ULL, min_ret_seq = 0ULL;
+        bool has_more = false;
+        size_t cnt = 0u;
+        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_err_t err = ash_account_pull_secrets(srv->cfg.acc_svc, bearer, since_seq, lim,
+                                                     &sec_epoch, &srv_seq, &min_ret_seq, &has_more,
+                                                     items, lim, &cnt, &detail);
+        if (err == ASH_ACC_ERR_GONE) {
+            free(items);
+            hbuf_t b = { 0 };
+            hbuf_puts(&b, "{\"error\":\"cursor_expired\",\"message\":\"Sync cursor expired\",\"min_retained_seq\":");
+            hbuf_put_u64(&b, min_ret_seq);
+            hbuf_puts(&b, "}");
+            if (!b.oom && (b.data != NULL)) {
+                send_http_response(sock, 410, "Gone", "application/json; charset=utf-8", b.data, b.len);
+            }
+            hbuf_free(&b);
+            return;
+        }
+        if (err != ASH_ACC_OK) {
+            free(items);
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+        hbuf_t b = { 0 };
+        hbuf_puts(&b, "{\"sec_key_epoch\":");
+        hbuf_put_u64(&b, sec_epoch);
+        hbuf_puts(&b, ",\"server_seq\":");
+        hbuf_put_u64(&b, srv_seq);
+        hbuf_puts(&b, ",\"min_retained_seq\":");
+        hbuf_put_u64(&b, min_ret_seq);
+        hbuf_puts(&b, ",\"has_more\":");
+        hbuf_puts(&b, has_more ? "true" : "false");
+        hbuf_puts(&b, ",\"items\":[");
+        for (size_t i = 0u; i < cnt; ++i) {
+            if (i > 0u) hbuf_puts(&b, ",");
+            append_sync_sec_view_json(&b, &items[i]);
+        }
+        hbuf_puts(&b, "]}");
+        free(items);
+        send_json_ok(sock, &b);
+        hbuf_free(&b);
+        return;
+    }
+
+    static const char k_sync_sec_pfx[] = "/api/v1/sync/secrets/";
+    if ((strcmp(method, "PUT") == 0) && (strncmp(path, k_sync_sec_pfx, sizeof(k_sync_sec_pfx) - 1u) == 0)) {
+        const char *hex_str = path + (sizeof(k_sync_sec_pfx) - 1u);
+        uint8_t sec_id[ASH_ACC_ID_BYTES];
+        if ((strlen(hex_str) != 32u) || !ash_hex_decode(hex_str, sec_id, sizeof(sec_id))) {
+            send_json_error(sock, 400, "Bad Request", "invalid_request", "Invalid secret_id", NULL);
+            return;
+        }
+        jdoc_t sdoc = { 0 };
+        if ((body_len == 0u) || !jdoc_parse(&sdoc, body, body_len) || (sdoc.nodes[0].type != J_OBJ)) {
+            jdoc_free(&sdoc);
+            send_json_error(sock, 400, "Bad Request", "invalid_json", "Malformed JSON body", NULL);
+            return;
+        }
+        uint64_t base_ver = 0ULL;
+        uint32_t key_epoch = 0u;
+        const char *mut_id = jobj_get_str(&sdoc, 0u, "client_mutation_id");
+        const char *ct_b64 = jobj_get_str(&sdoc, 0u, "ciphertext_b64");
+        bool deleted = jobj_get_bool(&sdoc, 0u, "deleted", false);
+        uint8_t *ct_raw = (uint8_t *)malloc(ASH_SYNC_SEC_CT_MAX);
+        size_t ct_len = 0u;
+        bool parse_ok = (ct_raw != NULL) &&
+                        jobj_get_u64(&sdoc, 0u, "base_version", &base_ver) &&
+                        jobj_get_u32(&sdoc, 0u, "key_epoch", &key_epoch) &&
+                        (mut_id != NULL) && (ct_b64 != NULL) &&
+                        ash_http_base64_decode(ct_b64, ct_raw, ASH_SYNC_SEC_CT_MAX, &ct_len) &&
+                        (ct_len > 0u);
+        char mut_copy[ASH_SYNC_CLIENT_MUT_MAX] = { 0 };
+        if (parse_ok && (strlen(mut_id) < sizeof(mut_copy))) {
+            snprintf(mut_copy, sizeof(mut_copy), "%s", mut_id);
+        } else {
+            parse_ok = false;
+        }
+        jdoc_free(&sdoc);
+        if (!parse_ok) {
+            free(ct_raw);
+            send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
+            return;
+        }
+
+        ash_sync_sec_put_result_t *res = (ash_sync_sec_put_result_t *)calloc(1u, sizeof(*res));
+        if (res == NULL) {
+            free(ct_raw);
+            send_json_error(sock, 500, "Internal Server Error", "storage_error", "Out of memory", NULL);
+            return;
+        }
+        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_err_t err = ash_account_put_secret(srv->cfg.acc_svc, bearer, sec_id, base_ver,
+                                                   has_if_match, if_match_ver, mut_copy, key_epoch,
+                                                   deleted, ct_raw, (uint16_t)ct_len, res, &detail);
+        free(ct_raw);
+        if (err == ASH_ACC_ERR_CONFLICT) {
+            hbuf_t b = { 0 };
+            if (res->conflict_kind == ASH_SYNC_CONFLICT_EPOCH) {
+                hbuf_puts(&b, "{\"error\":\"epoch_mismatch\",\"message\":\"Secrets key epoch mismatch\",\"current_sec_epoch\":");
+                hbuf_put_u64(&b, res->current_sec_epoch);
+                hbuf_puts(&b, "}");
+            } else {
+                hbuf_puts(&b, "{\"error\":\"version_mismatch\",\"message\":\"Version conflict\"");
+                if (res->has_server_record) {
+                    hbuf_puts(&b, ",\"server_record\":");
+                    append_sync_sec_view_json(&b, &res->server_record);
+                }
+                hbuf_puts(&b, "}");
+            }
+            free(res);
+            if (!b.oom && (b.data != NULL)) {
+                send_http_response(sock, 409, "Conflict", "application/json; charset=utf-8", b.data, b.len);
+            }
+            hbuf_free(&b);
+            return;
+        }
+        if (err != ASH_ACC_OK) {
+            free(res);
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+
+        char etag[64];
+        snprintf(etag, sizeof(etag), "ETag: \"v%llu\"\r\n", (unsigned long long)res->version);
+        hbuf_t b = { 0 };
+        hbuf_puts(&b, "{\"version\":");
+        hbuf_put_u64(&b, res->version);
+        hbuf_puts(&b, ",\"sync_seq\":");
+        hbuf_put_u64(&b, res->sync_seq);
+        hbuf_puts(&b, "}");
+        free(res);
+        send_json_ok_ex(sock, etag, &b);
+        hbuf_free(&b);
+        return;
+    }
     if ((strcmp(method, "GET") == 0) && (strcmp(path, "/api/v1/sync/devices") == 0)) {
         uint64_t since_seq = 0ULL;
         uint64_t lim64 = 256ULL;
