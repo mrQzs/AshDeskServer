@@ -466,7 +466,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         return;
     }
 
-    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 14..18) */
+    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 0x20..0x24) */
     if (((mtype >= (uint8_t)ASH_RDV1_REG) && (mtype <= (uint8_t)ASH_RDV1_REG_TAKEN)) ||
         ((mtype >= (uint8_t)ASH_RDV1_WOL_REG) && (mtype <= (uint8_t)ASH_RDV1_WOL_PUSH))) {
         ash_rdv1_msg_t m1;
@@ -573,7 +573,9 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ash_wol_peer_t peers[ASH_WOL_MAX_PEERS];
             uint8_t peer_cnt = 0u;
             ash_wol_status_t wst = ash_registry_handle_wol(&srv->registry, &m1, now_us, peers, &peer_cnt);
-            if (wst == ASH_WOL_DISPATCHED) {
+            if (wst == ASH_WOL_DISABLED_OR_UNAUTH) {
+                ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            } else if (wst == ASH_WOL_DISPATCHED) {
                 ash_rdv1_msg_t push;
                 memset(&push, 0, sizeof(push));
                 push.type       = (uint8_t)ASH_RDV1_WOL_PUSH;

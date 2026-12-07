@@ -443,6 +443,14 @@ TEST(WireCodec, V2AuthLicenseTicketAndTcp443Framing) {
 }
 
 TEST(WireCodec, V1WolCapabilityAndMessagesKeepRegUntouchedAndStayAntiAmplificationSafe) {
+    /* Verify WoL v1 types sit cleanly at 0x20..0x24 without colliding with v2 types 0x10..0x1E */
+    EXPECT_EQ((uint8_t)ASH_RDV1_WOL_REG,    0x20u);
+    EXPECT_EQ((uint8_t)ASH_RDV1_WOL_REG_OK, 0x21u);
+    EXPECT_EQ((uint8_t)ASH_RDV1_WOL_REQ,    0x22u);
+    EXPECT_EQ((uint8_t)ASH_RDV1_WOL_ACK,    0x23u);
+    EXPECT_EQ((uint8_t)ASH_RDV1_WOL_PUSH,   0x24u);
+    EXPECT_GT((uint8_t)ASH_RDV1_WOL_REG,    (uint8_t)ASH_MSG_NODE_HB);
+
     /* 1. Standard REG carries no unknown 0xE3 trailing bytes; unknown trailing tag is rejected (old-server compatibility) */
     ash_rdv1_msg_t reg;
     std::memset(&reg, 0, sizeof(reg));

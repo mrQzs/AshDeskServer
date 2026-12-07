@@ -1125,6 +1125,41 @@ TEST_F(ServerEnv, WolRelayVerifiesTargetSubnetSelectsSamePublicIpNeighborAndEnfo
     EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_NO_NEIGHBOR);
     EXPECT_EQ(ack.wol_relayed, 0u);
 
+    /* (vi) Repeated unauthorized WOL_REQ accumulates ip_guard strikes until source IP is blocked */
+#ifdef _WIN32
+    DWORD cli_short_tv = 80;
+    setsockopt(sock_cli, SOL_SOCKET, SO_RCVTIMEO, (const char *)&cli_short_tv, sizeof(cli_short_tv));
+#else
+    struct timeval cli_short_tv = { 0, 80000 };
+    setsockopt(sock_cli, SOL_SOCKET, SO_RCVTIMEO, &cli_short_tv, sizeof(cli_short_tv));
+#endif
+    bool blocked = false;
+    for (uint32_t k = 0u; k < (cfg.ip_max_strikes + 4u); ++k) {
+        ash_rdv1_msg_t bad_rq;
+        std::memset(&bad_rq, 0, sizeof(bad_rq));
+        bad_rq.type       = ASH_RDV1_WOL_REQ;
+        bad_rq.req        = 100u + k;
+        bad_rq.wol_prefix = 24u;
+        std::strcpy(bad_rq.name, "wol-b");
+        std::memcpy(bad_rq.wol_mac, mac_b, 6u);
+        std::memcpy(bad_rq.wol_ip, ip_real, 4u);
+        std::memcpy(bad_rq.wol_tok, bad_tok, ASH_WOL_TOK_LEN);
+        uint8_t bbuf[128], brx[128];
+        size_t bn = ash_rdv1_build(bbuf, sizeof(bbuf), &bad_rq);
+        ASSERT_GT(bn, 0u);
+        ASSERT_EQ((int)sendto(sock_cli, (const char *)bbuf, (ash_io_len_t)bn, 0,
+                              (const struct sockaddr *)&srv_sa, sizeof(srv_sa)), (int)bn);
+        int br = (int)recvfrom(sock_cli, (char *)brx, (ash_io_len_t)sizeof(brx), 0, nullptr, nullptr);
+        if (br < 0) {
+            blocked = true;
+            break;
+        }
+        ash_rdv1_msg_t back;
+        ASSERT_TRUE(ash_rdv1_parse(brx, (size_t)br, &back));
+        EXPECT_EQ(back.wol_status, (uint8_t)ASH_WOL_DISABLED_OR_UNAUTH);
+    }
+    EXPECT_TRUE(blocked);
+
     ash_sock_close(sock_leg);
     ash_sock_close(sock_cli);
     ash_sock_close(sock_d);

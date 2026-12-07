@@ -108,13 +108,12 @@ typedef enum {
      * no proof. Both replies are shorter than the REG that triggers them. */
     ASH_RDV1_REG_CHAL        = 12,
     ASH_RDV1_REG_TAKEN       = 13,
-    /* Wake-on-LAN signaling (D6-01). Server advertises ASH_SRVF_WOL on REG_OK only when REG carried ASH_HF_WOL_OK
-     * and the extended REG_OK stays <= the REG length, so old hosts/servers stay byte-compatible with zero strikes. */
-    ASH_RDV1_WOL_REG         = 14,
-    ASH_RDV1_WOL_REG_OK      = 15,
-    ASH_RDV1_WOL_REQ         = 16,
-    ASH_RDV1_WOL_ACK         = 17,
-    ASH_RDV1_WOL_PUSH        = 18,
+    /* Wake-on-LAN signaling (D6-01), placed at 0x20..0x24 to avoid v2 types 0x10..0x1E. */
+    ASH_RDV1_WOL_REG         = 0x20,
+    ASH_RDV1_WOL_REG_OK      = 0x21,
+    ASH_RDV1_WOL_REQ         = 0x22,
+    ASH_RDV1_WOL_ACK         = 0x23,
+    ASH_RDV1_WOL_PUSH        = 0x24,
 
     /* v2 Production Authenticated Signaling & Cluster Control */
     ASH_MSG_COOKIE_CHALLENGE = 0x10,
