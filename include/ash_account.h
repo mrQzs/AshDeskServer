@@ -189,12 +189,44 @@ typedef struct {
     bool      present;
     uint32_t  key_epoch;
     uint64_t  version;
+    uint16_t  schema_version;
     uint64_t  updated_at_ms;
     char      updated_by_device[ASH_ACC_DEV_ID_MAX];
     char      last_mutation_id[ASH_SYNC_CLIENT_MUT_MAX];
     uint32_t  ct_len;
     uint8_t  *ct;
 } ash_sync_cfg_slot_t;
+
+typedef struct {
+    bool     not_found;
+    uint32_t cfg_key_epoch;
+    uint64_t version;
+    uint16_t schema_version;
+    uint64_t updated_at_ms;
+    char     updated_by_device[ASH_ACC_DEV_ID_MAX];
+    char     updated_by_device_name[ASH_ACC_DEV_NAME_MAX];
+    uint16_t cfg_env_len;
+    uint8_t  cfg_env[ASH_ACC_ENV_MAX];
+    uint32_t ct_len;
+    uint8_t  ct[ASH_SYNC_CFG_CT_MAX];
+} ash_sync_cfg_view_t;
+
+typedef struct {
+    ash_sync_conflict_kind_t conflict_kind;
+    uint64_t                 version;
+    uint32_t                 cfg_key_epoch;
+    uint16_t                 cfg_env_len;
+    uint8_t                  cfg_env[ASH_ACC_ENV_MAX];
+    bool                     has_server_record;
+    ash_sync_cfg_view_t      server_record;
+} ash_sync_cfg_put_result_t;
+
+typedef struct {
+    uint8_t        record_id[ASH_ACC_ID_BYTES];
+    bool           deleted;
+    uint16_t       ct_len;
+    const uint8_t *ct;
+} ash_sync_rotate_dev_item_t;
 
 typedef struct {
     uint8_t   secret_id[ASH_ACC_ID_BYTES];
@@ -485,6 +517,49 @@ ash_acc_err_t ash_account_put_secret(ash_account_svc_t *svc,
                                      uint16_t ct_len,
                                      ash_sync_sec_put_result_t *out_res,
                                      ash_acc_err_detail_t *detail);
+
+/* X-03 Settings Blind-Sync & Atomic K_cfg Key Rotation */
+void ash_account_resolve_device_name(ash_account_svc_t *svc,
+                                     const uint8_t account_id[ASH_ACC_ID_BYTES],
+                                     const char *device_id,
+                                     char out_name[ASH_ACC_DEV_NAME_MAX]);
+
+ash_acc_err_t ash_account_get_settings(ash_account_svc_t *svc,
+                                       const char *access_token,
+                                       bool is_advanced,
+                                       ash_sync_cfg_view_t *out_view,
+                                       ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_put_settings(ash_account_svc_t *svc,
+                                       const char *access_token,
+                                       bool is_advanced,
+                                       uint64_t base_version,
+                                       bool has_if_match,
+                                       uint64_t if_match_version,
+                                       const char *client_mutation_id,
+                                       uint32_t cfg_key_epoch,
+                                       uint16_t schema_version,
+                                       const uint8_t *ct,
+                                       uint32_t ct_len,
+                                       ash_sync_cfg_put_result_t *out_res,
+                                       ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_rotate_cfg_key(ash_account_svc_t *svc,
+                                         const char *access_token,
+                                         uint32_t base_cfg_epoch,
+                                         uint64_t base_dev_sync_seq,
+                                         uint64_t base_basic_version,
+                                         uint64_t base_advanced_version,
+                                         const uint8_t *new_cfg_env,
+                                         uint16_t new_cfg_env_len,
+                                         const uint8_t *basic_ct,
+                                         uint32_t basic_ct_len,
+                                         const uint8_t *adv_ct,
+                                         uint32_t adv_ct_len,
+                                         const ash_sync_rotate_dev_item_t *dev_items,
+                                         size_t dev_count,
+                                         uint32_t *out_new_cfg_epoch,
+                                         ash_acc_err_detail_t *detail);
 
 /* Sync slot helpers (shared with D1-02 / D1-03 / X-03 and snapshot verification tests) */
 ash_acc_err_t ash_account_sync_seed_dev(ash_account_svc_t *svc,
