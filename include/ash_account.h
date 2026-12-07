@@ -85,7 +85,8 @@ typedef enum {
     ASH_ACC_ERR_GONE = 22,
     ASH_ACC_ERR_PROOF_INVALID = 23,
     ASH_ACC_ERR_WRONG_PASSWORD = 24,
-    ASH_ACC_ERR_STORAGE = 25
+    ASH_ACC_ERR_STORAGE = 25,
+    ASH_ACC_ERR_INVALID_VERSION = 26
 } ash_acc_err_t;
 
 typedef enum {
@@ -147,12 +148,42 @@ typedef struct {
     uint64_t  version;
     uint64_t  sync_seq;
     bool      deleted;
+    uint64_t  deleted_at_ms;
     uint64_t  updated_at_ms;
     char      updated_by_device[ASH_ACC_DEV_ID_MAX];
     char      last_mutation_id[ASH_SYNC_CLIENT_MUT_MAX];
     uint16_t  ct_len;
     uint8_t  *ct;
 } ash_sync_dev_slot_t;
+
+typedef struct {
+    uint8_t  record_id[ASH_ACC_ID_BYTES];
+    uint32_t key_epoch;
+    uint64_t version;
+    uint64_t sync_seq;
+    bool     deleted;
+    uint64_t updated_at_ms;
+    char     updated_by_device[ASH_ACC_DEV_ID_MAX];
+    uint16_t ct_len;
+    uint8_t  ct[ASH_SYNC_DEV_CT_MAX];
+} ash_sync_dev_view_t;
+
+typedef enum {
+    ASH_SYNC_CONFLICT_NONE = 0,
+    ASH_SYNC_CONFLICT_EPOCH = 1,
+    ASH_SYNC_CONFLICT_VERSION = 2
+} ash_sync_conflict_kind_t;
+
+typedef struct {
+    ash_sync_conflict_kind_t conflict_kind;
+    uint64_t                 version;
+    uint64_t                 sync_seq;
+    uint32_t                 current_cfg_epoch;
+    uint16_t                 cfg_env_len;
+    uint8_t                  cfg_env[ASH_ACC_ENV_MAX];
+    bool                     has_server_record;
+    ash_sync_dev_view_t      server_record;
+} ash_sync_dev_put_result_t;
 
 typedef struct {
     bool      present;
@@ -323,6 +354,38 @@ void ash_account_get_metrics(ash_account_svc_t *svc,
                              uint64_t *out_users_total,
                              uint64_t *out_auth_failures_total,
                              uint64_t *out_rate_limited_total);
+
+size_t ash_account_memory_bytes(ash_account_svc_t *svc);
+
+/* D1-02 Devices Blind-Sync Endpoints */
+ash_acc_err_t ash_account_pull_devices(ash_account_svc_t *svc,
+                                       const char *access_token,
+                                       uint64_t since_seq,
+                                       uint32_t limit,
+                                       uint32_t *out_cfg_key_epoch,
+                                       uint8_t out_cfg_env[ASH_ACC_ENV_MAX],
+                                       uint16_t *out_cfg_env_len,
+                                       uint64_t *out_server_seq,
+                                       uint64_t *out_min_retained_seq,
+                                       bool *out_has_more,
+                                       ash_sync_dev_view_t *out_items,
+                                       size_t max_items,
+                                       size_t *out_count,
+                                       ash_acc_err_detail_t *detail);
+
+ash_acc_err_t ash_account_put_device(ash_account_svc_t *svc,
+                                     const char *access_token,
+                                     const uint8_t record_id[ASH_ACC_ID_BYTES],
+                                     uint64_t base_version,
+                                     bool has_if_match,
+                                     uint64_t if_match_version,
+                                     const char *client_mutation_id,
+                                     uint32_t key_epoch,
+                                     bool deleted,
+                                     const uint8_t *ct,
+                                     uint16_t ct_len,
+                                     ash_sync_dev_put_result_t *out_res,
+                                     ash_acc_err_detail_t *detail);
 
 /* Sync slot helpers (shared with D1-02 / D1-03 / X-03 and snapshot verification tests) */
 ash_acc_err_t ash_account_sync_seed_dev(ash_account_svc_t *svc,

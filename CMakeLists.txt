@@ -110,6 +110,7 @@ if(ASH_HAVE_GTEST)
     tests/gtest_registry_relay.cpp
     tests/gtest_account.cpp
     tests/gtest_account_http.cpp
+    tests/gtest_sync_devices.cpp
     tests/gtest_e2e_server.cpp
   )
   target_link_libraries(ash_gtest PRIVATE GTest::gtest_main ash_core)

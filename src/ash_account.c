@@ -500,6 +500,7 @@ static bool serialize_snapshot(const ash_account_svc_t *svc, ash_buf_t *out) {
             buf_put_u64(out, s->version);
             buf_put_u64(out, s->sync_seq);
             buf_put_u8(out, s->deleted ? 1u : 0u);
+            buf_put_u64(out, s->deleted_at_ms);
             buf_put_u64(out, s->updated_at_ms);
             buf_put_str_u8(out, s->updated_by_device);
             buf_put_str_u8(out, s->last_mutation_id);
@@ -759,6 +760,7 @@ static bool deserialize_snapshot(ash_account_svc_t *svc, const uint8_t *buf, siz
                     !rd_u64(&r, &s->version) ||
                     !rd_u64(&r, &s->sync_seq) ||
                     !rd_u8(&r, &del_u8) ||
+                    !rd_u64(&r, &s->deleted_at_ms) ||
                     !rd_u64(&r, &s->updated_at_ms) ||
                     !rd_str_u8(&r, s->updated_by_device, sizeof(s->updated_by_device)) ||
                     !rd_str_u8(&r, s->last_mutation_id, sizeof(s->last_mutation_id)) ||
@@ -2682,6 +2684,33 @@ void ash_account_get_metrics(ash_account_svc_t *svc,
     }
 }
 
+size_t ash_account_memory_bytes(ash_account_svc_t *svc) {
+    if (svc == NULL) return 0u;
+    ash_mutex_lock(&svc->mu);
+    size_t total = sizeof(*svc);
+    total += (size_t)svc->bucket_cap * sizeof(uint32_t);
+    total += (size_t)svc->account_cap * sizeof(ash_acc_t *);
+    total += (size_t)ACC_OTP_CAP * sizeof(ash_acc_otp_t);
+    total += (size_t)ACC_TICKET_CAP * sizeof(ash_acc_ticket_t);
+    total += (size_t)ACC_IP_RL_CAP * sizeof(ash_acc_ip_rl_t);
+    total += (size_t)ACC_EMAIL_RL_CAP * sizeof(ash_acc_email_rl_t);
+    for (uint32_t i = 0u; i < svc->account_count; ++i) {
+        const ash_acc_t *a = svc->accounts[i];
+        total += sizeof(*a) + a->cfg_env_len + a->sec_env_len;
+        total += (size_t)a->dev_cap * sizeof(ash_sync_dev_slot_t);
+        for (uint32_t j = 0u; j < a->dev_count; ++j) {
+            total += a->devs[j].ct_len;
+        }
+        total += a->cfg_basic.ct_len + a->cfg_advanced.ct_len;
+        total += (size_t)a->sec_cap * sizeof(ash_sync_sec_slot_t);
+        for (uint32_t j = 0u; j < a->sec_count; ++j) {
+            total += a->sec_items[j].ct_len;
+        }
+    }
+    ash_mutex_unlock(&svc->mu);
+    return total;
+}
+
 /* ---------------- Sync slot helpers (variable-length) ---------------- */
 
 static void mark_sync_dirty_locked(ash_account_svc_t *svc, uint64_t now_ms) {
@@ -2995,4 +3024,314 @@ ash_acc_err_t ash_account_sync_get_sec(ash_account_svc_t *svc,
     }
     ash_mutex_unlock(&svc->mu);
     return ASH_ACC_ERR_NOT_FOUND;
+}
+
+/* ---------------- D1-02 Devices Blind-Sync ---------------- */
+
+static void copy_dev_slot_view(const ash_sync_dev_slot_t *s, ash_sync_dev_view_t *v) {
+    memset(v, 0, sizeof(*v));
+    memcpy(v->record_id, s->record_id, ASH_ACC_ID_BYTES);
+    v->key_epoch     = s->key_epoch;
+    v->version       = s->version;
+    v->sync_seq      = s->sync_seq;
+    v->deleted       = s->deleted;
+    v->updated_at_ms = s->updated_at_ms;
+    snprintf(v->updated_by_device, sizeof(v->updated_by_device), "%s", s->updated_by_device);
+    v->ct_len = s->ct_len;
+    if ((s->ct_len > 0u) && (s->ct != NULL)) {
+        memcpy(v->ct, s->ct, s->ct_len);
+    }
+}
+
+static int cmp_dev_slot_ptr_seq(const void *pa, const void *pb) {
+    const ash_sync_dev_slot_t *const *a = (const ash_sync_dev_slot_t *const *)pa;
+    const ash_sync_dev_slot_t *const *b = (const ash_sync_dev_slot_t *const *)pb;
+    if ((*a)->sync_seq < (*b)->sync_seq) return -1;
+    if ((*a)->sync_seq > (*b)->sync_seq) return 1;
+    return 0;
+}
+
+ash_acc_err_t ash_account_pull_devices(ash_account_svc_t *svc,
+                                       const char *access_token,
+                                       uint64_t since_seq,
+                                       uint32_t limit,
+                                       uint32_t *out_cfg_key_epoch,
+                                       uint8_t out_cfg_env[ASH_ACC_ENV_MAX],
+                                       uint16_t *out_cfg_env_len,
+                                       uint64_t *out_server_seq,
+                                       uint64_t *out_min_retained_seq,
+                                       bool *out_has_more,
+                                       ash_sync_dev_view_t *out_items,
+                                       size_t max_items,
+                                       size_t *out_count,
+                                       ash_acc_err_detail_t *detail) {
+    if ((svc == NULL) || (out_count == NULL)) {
+        set_detail(detail, ASH_ACC_ERR_INVALID_ARG, -1, 0u);
+        return ASH_ACC_ERR_INVALID_ARG;
+    }
+
+    uint64_t now_ms = svc_now_ms(svc);
+    ash_mutex_lock(&svc->mu);
+    ash_acc_t *acc = NULL;
+    uint32_t dev_idx = 0u;
+    ash_acc_err_t auth_err = lookup_token_locked(svc, access_token, false, now_ms, &acc, &dev_idx);
+    if (auth_err != ASH_ACC_OK) {
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, auth_err, -1, 0u);
+        return auth_err;
+    }
+    acc->devices[dev_idx].last_seen_ms = now_ms;
+    svc->mut_gen++;
+    svc->soft_dirty = true;
+    svc->soft_dirty_gen = svc->mut_gen;
+
+    if (out_cfg_key_epoch != NULL) *out_cfg_key_epoch = acc->cfg_key_epoch;
+    if (out_cfg_env_len != NULL) *out_cfg_env_len = acc->cfg_env_len;
+    if ((out_cfg_env != NULL) && (acc->cfg_env_len > 0u) && (acc->cfg_env != NULL)) {
+        memcpy(out_cfg_env, acc->cfg_env, acc->cfg_env_len);
+    }
+    if (out_server_seq != NULL) *out_server_seq = acc->dev_sync_seq;
+    if (out_min_retained_seq != NULL) *out_min_retained_seq = acc->dev_min_retained_seq;
+
+    if ((since_seq > 0ULL) && (since_seq < acc->dev_min_retained_seq)) {
+        *out_count = 0u;
+        if (out_has_more != NULL) *out_has_more = false;
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_ERR_GONE, -1, 0u);
+        return ASH_ACC_ERR_GONE;
+    }
+
+    const ash_sync_dev_slot_t *matched[ASH_SYNC_DEV_MAX_ITEMS];
+    size_t match_cnt = 0u;
+    for (uint32_t i = 0u; i < acc->dev_count; ++i) {
+        if (acc->devs[i].sync_seq > since_seq) {
+            matched[match_cnt++] = &acc->devs[i];
+        }
+    }
+    if (match_cnt > 1u) {
+        qsort(matched, match_cnt, sizeof(matched[0]), cmp_dev_slot_ptr_seq);
+    }
+
+    size_t lim = (limit == 0u || limit > 256u) ? 256u : (size_t)limit;
+    if ((out_items != NULL) && (lim > max_items)) lim = max_items;
+    size_t take = (match_cnt < lim) ? match_cnt : lim;
+    if (out_has_more != NULL) *out_has_more = (match_cnt > take);
+    if (out_items != NULL) {
+        for (size_t i = 0u; i < take; ++i) {
+            copy_dev_slot_view(matched[i], &out_items[i]);
+        }
+    }
+    *out_count = take;
+    ash_mutex_unlock(&svc->mu);
+
+    set_detail(detail, ASH_ACC_OK, -1, 0u);
+    return ASH_ACC_OK;
+}
+
+ash_acc_err_t ash_account_put_device(ash_account_svc_t *svc,
+                                     const char *access_token,
+                                     const uint8_t record_id[ASH_ACC_ID_BYTES],
+                                     uint64_t base_version,
+                                     bool has_if_match,
+                                     uint64_t if_match_version,
+                                     const char *client_mutation_id,
+                                     uint32_t key_epoch,
+                                     bool deleted,
+                                     const uint8_t *ct,
+                                     uint16_t ct_len,
+                                     ash_sync_dev_put_result_t *out_res,
+                                     ash_acc_err_detail_t *detail) {
+    if ((svc == NULL) || (record_id == NULL) || (out_res == NULL) ||
+        (client_mutation_id == NULL) || (client_mutation_id[0] == '\0') ||
+        has_ctl_chars(client_mutation_id, ASH_SYNC_CLIENT_MUT_MAX) ||
+        (ct == NULL) || (ct_len == 0u) || (ct_len > ASH_SYNC_DEV_CT_MAX)) {
+        set_detail(detail, ASH_ACC_ERR_INVALID_ARG, -1, 0u);
+        return ASH_ACC_ERR_INVALID_ARG;
+    }
+
+    memset(out_res, 0, sizeof(*out_res));
+    uint64_t now_ms = svc_now_ms(svc);
+
+    ash_mutex_lock(&svc->mu);
+    ash_acc_t *acc = NULL;
+    uint32_t dev_idx = 0u;
+    ash_acc_err_t auth_err = lookup_token_locked(svc, access_token, false, now_ms, &acc, &dev_idx);
+    if (auth_err != ASH_ACC_OK) {
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, auth_err, -1, 0u);
+        return auth_err;
+    }
+    acc->devices[dev_idx].last_seen_ms = now_ms;
+    svc->soft_dirty = true;
+
+    if (key_epoch != acc->cfg_key_epoch) {
+        out_res->conflict_kind     = ASH_SYNC_CONFLICT_EPOCH;
+        out_res->current_cfg_epoch = acc->cfg_key_epoch;
+        out_res->cfg_env_len       = acc->cfg_env_len;
+        if ((acc->cfg_env_len > 0u) && (acc->cfg_env != NULL)) {
+            memcpy(out_res->cfg_env, acc->cfg_env, acc->cfg_env_len);
+        }
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_ERR_CONFLICT, -1, 0u);
+        return ASH_ACC_ERR_CONFLICT;
+    }
+
+    ash_sync_dev_slot_t *slot = NULL;
+    for (uint32_t i = 0u; i < acc->dev_count; ++i) {
+        if (memcmp(acc->devs[i].record_id, record_id, ASH_ACC_ID_BYTES) == 0) {
+            slot = &acc->devs[i];
+            break;
+        }
+    }
+
+    if (slot == NULL) {
+        if ((base_version != 0ULL) || (has_if_match && (if_match_version != 0ULL))) {
+            ash_mutex_unlock(&svc->mu);
+            set_detail(detail, ASH_ACC_ERR_INVALID_VERSION, -1, 0u);
+            return ASH_ACC_ERR_INVALID_VERSION;
+        }
+
+        if (acc->dev_count >= ASH_SYNC_DEV_MAX_ITEMS) {
+            /* Evict expired tombstones (>= 90 days deleted) */
+            uint32_t keep_idx = 0u;
+            uint64_t max_evicted_seq = 0ULL;
+            bool evicted_any = false;
+            for (uint32_t i = 0u; i < acc->dev_count; ++i) {
+                ash_sync_dev_slot_t *cand = &acc->devs[i];
+                bool expired_tomb = cand->deleted && (cand->deleted_at_ms != 0ULL) &&
+                                    (now_ms >= cand->deleted_at_ms) &&
+                                    ((now_ms - cand->deleted_at_ms) >= ASH_ACC_DEV_IDLE_EVICT_MS);
+                if (expired_tomb) {
+                    if (cand->sync_seq > max_evicted_seq) max_evicted_seq = cand->sync_seq;
+                    evicted_any = true;
+                    if (cand->ct != NULL) {
+                        ash_secure_zero(cand->ct, cand->ct_len);
+                        free(cand->ct);
+                    }
+                } else {
+                    if (keep_idx != i) {
+                        acc->devs[keep_idx] = acc->devs[i];
+                    }
+                    keep_idx++;
+                }
+            }
+            acc->dev_count = keep_idx;
+            if (evicted_any && ((max_evicted_seq + 1ULL) > acc->dev_min_retained_seq)) {
+                acc->dev_min_retained_seq = max_evicted_seq + 1ULL;
+            }
+            if (acc->dev_count >= ASH_SYNC_DEV_MAX_ITEMS) {
+                ash_mutex_unlock(&svc->mu);
+                set_detail(detail, ASH_ACC_ERR_QUOTA_EXCEEDED, -1, 0u);
+                return ASH_ACC_ERR_QUOTA_EXCEEDED;
+            }
+        }
+
+        if (acc->dev_count >= acc->dev_cap) {
+            uint32_t ncap = (acc->dev_cap == 0u) ? 16u : (acc->dev_cap * 2u);
+            if (ncap > ASH_SYNC_DEV_MAX_ITEMS) ncap = ASH_SYNC_DEV_MAX_ITEMS;
+            ash_sync_dev_slot_t *na = (ash_sync_dev_slot_t *)realloc(acc->devs, (size_t)ncap * sizeof(*na));
+            if (na == NULL) {
+                ash_mutex_unlock(&svc->mu);
+                set_detail(detail, ASH_ACC_ERR_STORAGE, -1, 0u);
+                return ASH_ACC_ERR_STORAGE;
+            }
+            acc->devs = na;
+            acc->dev_cap = ncap;
+        }
+
+        uint8_t *copy = (uint8_t *)malloc(ct_len);
+        if (copy == NULL) {
+            ash_mutex_unlock(&svc->mu);
+            set_detail(detail, ASH_ACC_ERR_STORAGE, -1, 0u);
+            return ASH_ACC_ERR_STORAGE;
+        }
+        memcpy(copy, ct, ct_len);
+
+        slot = &acc->devs[acc->dev_count++];
+        memset(slot, 0, sizeof(*slot));
+        memcpy(slot->record_id, record_id, ASH_ACC_ID_BYTES);
+        slot->key_epoch     = acc->cfg_key_epoch;
+        slot->version       = 1ULL;
+        acc->dev_sync_seq  += 1ULL;
+        slot->sync_seq      = acc->dev_sync_seq;
+        slot->deleted       = deleted;
+        slot->deleted_at_ms = deleted ? now_ms : 0ULL;
+        slot->updated_at_ms = now_ms;
+        snprintf(slot->updated_by_device, sizeof(slot->updated_by_device), "%s", acc->devices[dev_idx].device_id);
+        snprintf(slot->last_mutation_id, sizeof(slot->last_mutation_id), "%s", client_mutation_id);
+        slot->ct_len = ct_len;
+        slot->ct     = copy;
+
+        out_res->version  = slot->version;
+        out_res->sync_seq = slot->sync_seq;
+        mark_sync_dirty_locked(svc, now_ms);
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_OK, -1, 0u);
+        return ASH_ACC_OK;
+    }
+
+    /* Existing slot: idempotent retry check */
+    if ((slot->version == (base_version + 1ULL)) &&
+        (strcmp(slot->last_mutation_id, client_mutation_id) == 0)) {
+        out_res->version  = slot->version;
+        out_res->sync_seq = slot->sync_seq;
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_OK, -1, 0u);
+        return ASH_ACC_OK;
+    }
+
+    /* Double delete convergence */
+    if (deleted && slot->deleted) {
+        out_res->version  = slot->version;
+        out_res->sync_seq = slot->sync_seq;
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_OK, -1, 0u);
+        return ASH_ACC_OK;
+    }
+
+    if (base_version > slot->version) {
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_ERR_INVALID_VERSION, -1, 0u);
+        return ASH_ACC_ERR_INVALID_VERSION;
+    }
+
+    if ((base_version < slot->version) || (has_if_match && (if_match_version != slot->version))) {
+        out_res->conflict_kind     = ASH_SYNC_CONFLICT_VERSION;
+        out_res->has_server_record = true;
+        copy_dev_slot_view(slot, &out_res->server_record);
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_ERR_CONFLICT, -1, 0u);
+        return ASH_ACC_ERR_CONFLICT;
+    }
+
+    uint8_t *new_ct = (uint8_t *)malloc(ct_len);
+    if (new_ct == NULL) {
+        ash_mutex_unlock(&svc->mu);
+        set_detail(detail, ASH_ACC_ERR_STORAGE, -1, 0u);
+        return ASH_ACC_ERR_STORAGE;
+    }
+    memcpy(new_ct, ct, ct_len);
+
+    if (slot->ct != NULL) {
+        ash_secure_zero(slot->ct, slot->ct_len);
+        free(slot->ct);
+    }
+    slot->ct            = new_ct;
+    slot->ct_len        = ct_len;
+    slot->key_epoch     = acc->cfg_key_epoch;
+    slot->version      += 1ULL;
+    acc->dev_sync_seq  += 1ULL;
+    slot->sync_seq      = acc->dev_sync_seq;
+    slot->deleted       = deleted;
+    slot->deleted_at_ms = deleted ? ((slot->deleted_at_ms != 0ULL) ? slot->deleted_at_ms : now_ms) : 0ULL;
+    slot->updated_at_ms = now_ms;
+    snprintf(slot->updated_by_device, sizeof(slot->updated_by_device), "%s", acc->devices[dev_idx].device_id);
+    snprintf(slot->last_mutation_id, sizeof(slot->last_mutation_id), "%s", client_mutation_id);
+
+    out_res->version  = slot->version;
+    out_res->sync_seq = slot->sync_seq;
+    mark_sync_dirty_locked(svc, now_ms);
+    ash_mutex_unlock(&svc->mu);
+    set_detail(detail, ASH_ACC_OK, -1, 0u);
+    return ASH_ACC_OK;
 }

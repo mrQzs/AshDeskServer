@@ -739,21 +739,24 @@ static bool sock_send_all(ash_sock_t s, const void *buf, size_t len) {
     return true;
 }
 
-static void send_http_response(ash_sock_t s,
-                               int status_code,
-                               const char *reason,
-                               const char *content_type,
-                               const char *body,
-                               size_t body_len) {
-    char hdr[512];
+static void send_http_response_ex(ash_sock_t s,
+                                  int status_code,
+                                  const char *reason,
+                                  const char *content_type,
+                                  const char *extra_hdrs,
+                                  const char *body,
+                                  size_t body_len) {
+    char hdr[768];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "Cache-Control: no-store\r\n"
+        "%s"
         "Connection: close\r\n"
         "\r\n",
-        status_code, reason, content_type, body_len);
+        status_code, reason, content_type, body_len,
+        (extra_hdrs != NULL) ? extra_hdrs : "");
     if ((n > 0) && ((size_t)n < sizeof(hdr))) {
         (void)sock_send_all(s, hdr, (size_t)n);
         if ((body_len > 0u) && (body != NULL)) {
@@ -762,16 +765,29 @@ static void send_http_response(ash_sock_t s,
     }
 }
 
-static void send_json_ok(ash_sock_t s, const hbuf_t *body) {
+static void send_http_response(ash_sock_t s,
+                               int status_code,
+                               const char *reason,
+                               const char *content_type,
+                               const char *body,
+                               size_t body_len) {
+    send_http_response_ex(s, status_code, reason, content_type, NULL, body, body_len);
+}
+
+static void send_json_ok_ex(ash_sock_t s, const char *extra_hdrs, const hbuf_t *body) {
     if (body->oom) {
         static const char k_oom[] = "{\"error\":\"storage_error\",\"message\":\"Out of memory\"}";
         send_http_response(s, 500, "Internal Server Error", "application/json; charset=utf-8",
                            k_oom, sizeof(k_oom) - 1u);
         return;
     }
-    send_http_response(s, 200, "OK", "application/json; charset=utf-8",
-                       (body->data != NULL) ? body->data : "{}",
-                       (body->data != NULL) ? body->len : 2u);
+    send_http_response_ex(s, 200, "OK", "application/json; charset=utf-8", extra_hdrs,
+                          (body->data != NULL) ? body->data : "{}",
+                          (body->data != NULL) ? body->len : 2u);
+}
+
+static void send_json_ok(ash_sock_t s, const hbuf_t *body) {
+    send_json_ok_ex(s, NULL, body);
 }
 
 static void send_json_error(ash_sock_t s,
@@ -850,6 +866,12 @@ static void send_acc_error(ash_sock_t s, ash_acc_err_t err, const ash_acc_err_de
         break;
     case ASH_ACC_ERR_TOO_MANY_DEVICES:
         send_json_error(s, 409, "Conflict", "too_many_devices", "Maximum 32 devices reached", detail);
+        break;
+    case ASH_ACC_ERR_QUOTA_EXCEEDED:
+        send_json_error(s, 409, "Conflict", "quota_exceeded", "Sync item quota exceeded", detail);
+        break;
+    case ASH_ACC_ERR_INVALID_VERSION:
+        send_json_error(s, 400, "Bad Request", "invalid_version", "Invalid record version", detail);
         break;
     case ASH_ACC_ERR_RATE_LIMITED:
         send_json_error(s, 429, "Too Many Requests", "rate_limited", "Too many requests", detail);
@@ -1053,6 +1075,54 @@ static void append_auth_json(hbuf_t *b, const ash_acc_auth_result_t *r) {
     hbuf_puts(b, "}");
 }
 
+static bool query_get_u64(const char *query, const char *key, uint64_t *out) {
+    if ((query == NULL) || (key == NULL) || (out == NULL)) return false;
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p != '\0') {
+        const char *amp = strchr(p, '&');
+        size_t seg_len = (amp != NULL) ? (size_t)(amp - p) : strlen(p);
+        if ((seg_len > klen + 1u) && (strncmp(p, key, klen) == 0) && (p[klen] == '=')) {
+            const char *val = p + klen + 1u;
+            size_t vlen = seg_len - klen - 1u;
+            uint64_t acc = 0ULL;
+            for (size_t i = 0u; i < vlen; ++i) {
+                if ((val[i] < '0') || (val[i] > '9')) return false;
+                uint64_t dig = (uint64_t)(uint8_t)(val[i] - '0');
+                if (acc > ((UINT64_MAX - dig) / 10ULL)) return false;
+                acc = (acc * 10ULL) + dig;
+            }
+            *out = acc;
+            return true;
+        }
+        if (amp == NULL) break;
+        p = amp + 1;
+    }
+    return false;
+}
+
+static void append_sync_dev_view_json(hbuf_t *b, const ash_sync_dev_view_t *v) {
+    char hex_id[33];
+    ash_hex_encode(v->record_id, ASH_ACC_ID_BYTES, hex_id);
+    hbuf_puts(b, "{\"record_id\":");
+    hbuf_put_json_str(b, hex_id);
+    hbuf_puts(b, ",\"key_epoch\":");
+    hbuf_put_u64(b, v->key_epoch);
+    hbuf_puts(b, ",\"version\":");
+    hbuf_put_u64(b, v->version);
+    hbuf_puts(b, ",\"sync_seq\":");
+    hbuf_put_u64(b, v->sync_seq);
+    hbuf_puts(b, ",\"deleted\":");
+    hbuf_puts(b, v->deleted ? "true" : "false");
+    hbuf_puts(b, ",\"updated_at_ms\":");
+    hbuf_put_u64(b, v->updated_at_ms);
+    hbuf_puts(b, ",\"updated_by_device\":");
+    hbuf_put_json_str(b, v->updated_by_device);
+    hbuf_puts(b, ",\"ciphertext_b64\":");
+    hbuf_put_b64(b, v->ct, v->ct_len);
+    hbuf_puts(b, "}");
+}
+
 /* ---------------- Route Dispatch ---------------- */
 
 static void handle_account_request(ash_http_account_t *srv,
@@ -1062,9 +1132,168 @@ static void handle_account_request(ash_http_account_t *srv,
                                    const char *query,
                                    const char *client_ip,
                                    const char *bearer,
+                                   bool has_if_match,
+                                   uint64_t if_match_ver,
                                    const char *body,
                                    size_t body_len) {
-    (void)query;
+    if ((strcmp(method, "GET") == 0) && (strcmp(path, "/api/v1/sync/devices") == 0)) {
+        uint64_t since_seq = 0ULL;
+        uint64_t lim64 = 256ULL;
+        (void)query_get_u64(query, "since_seq", &since_seq);
+        (void)query_get_u64(query, "limit", &lim64);
+        if (lim64 == 0ULL) lim64 = 1ULL;
+        if (lim64 > 256ULL) lim64 = 256ULL;
+        uint32_t lim = (uint32_t)lim64;
+
+        ash_sync_dev_view_t *items = (ash_sync_dev_view_t *)calloc(lim, sizeof(ash_sync_dev_view_t));
+        if (items == NULL) {
+            send_json_error(sock, 500, "Internal Server Error", "storage_error", "Out of memory", NULL);
+            return;
+        }
+        uint32_t cfg_epoch = 0u;
+        uint8_t cfg_env[ASH_ACC_ENV_MAX];
+        uint16_t cfg_env_len = 0u;
+        uint64_t srv_seq = 0ULL, min_ret_seq = 0ULL;
+        bool has_more = false;
+        size_t cnt = 0u;
+        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_err_t err = ash_account_pull_devices(srv->cfg.acc_svc, bearer, since_seq, lim,
+                                                     &cfg_epoch, cfg_env, &cfg_env_len,
+                                                     &srv_seq, &min_ret_seq, &has_more,
+                                                     items, lim, &cnt, &detail);
+        if (err == ASH_ACC_ERR_GONE) {
+            free(items);
+            hbuf_t b = { 0 };
+            hbuf_puts(&b, "{\"error\":\"cursor_expired\",\"message\":\"Sync cursor expired\",\"min_retained_seq\":");
+            hbuf_put_u64(&b, min_ret_seq);
+            hbuf_puts(&b, "}");
+            if (!b.oom && (b.data != NULL)) {
+                send_http_response(sock, 410, "Gone", "application/json; charset=utf-8", b.data, b.len);
+            }
+            hbuf_free(&b);
+            return;
+        }
+        if (err != ASH_ACC_OK) {
+            free(items);
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+        hbuf_t b = { 0 };
+        hbuf_puts(&b, "{\"cfg_key_epoch\":");
+        hbuf_put_u64(&b, cfg_epoch);
+        hbuf_puts(&b, ",\"cfg_key_envelope\":");
+        hbuf_put_b64(&b, cfg_env, cfg_env_len);
+        hbuf_puts(&b, ",\"server_seq\":");
+        hbuf_put_u64(&b, srv_seq);
+        hbuf_puts(&b, ",\"min_retained_seq\":");
+        hbuf_put_u64(&b, min_ret_seq);
+        hbuf_puts(&b, ",\"has_more\":");
+        hbuf_puts(&b, has_more ? "true" : "false");
+        hbuf_puts(&b, ",\"items\":[");
+        for (size_t i = 0u; i < cnt; ++i) {
+            if (i > 0u) hbuf_puts(&b, ",");
+            append_sync_dev_view_json(&b, &items[i]);
+        }
+        hbuf_puts(&b, "]}");
+        free(items);
+        send_json_ok(sock, &b);
+        hbuf_free(&b);
+        return;
+    }
+
+    static const char k_sync_dev_pfx[] = "/api/v1/sync/devices/";
+    if ((strcmp(method, "PUT") == 0) && (strncmp(path, k_sync_dev_pfx, sizeof(k_sync_dev_pfx) - 1u) == 0)) {
+        const char *hex_str = path + (sizeof(k_sync_dev_pfx) - 1u);
+        uint8_t rec_id[ASH_ACC_ID_BYTES];
+        if ((strlen(hex_str) != 32u) || !ash_hex_decode(hex_str, rec_id, sizeof(rec_id))) {
+            send_json_error(sock, 400, "Bad Request", "invalid_request", "Invalid record_id", NULL);
+            return;
+        }
+        jdoc_t sdoc = { 0 };
+        if ((body_len == 0u) || !jdoc_parse(&sdoc, body, body_len) || (sdoc.nodes[0].type != J_OBJ)) {
+            jdoc_free(&sdoc);
+            send_json_error(sock, 400, "Bad Request", "invalid_json", "Malformed JSON body", NULL);
+            return;
+        }
+        uint64_t base_ver = 0ULL;
+        uint32_t key_epoch = 0u;
+        const char *mut_id = jobj_get_str(&sdoc, 0u, "client_mutation_id");
+        const char *ct_b64 = jobj_get_str(&sdoc, 0u, "ciphertext_b64");
+        bool deleted = jobj_get_bool(&sdoc, 0u, "deleted", false);
+        uint8_t *ct_raw = (uint8_t *)malloc(ASH_SYNC_DEV_CT_MAX);
+        size_t ct_len = 0u;
+        bool parse_ok = (ct_raw != NULL) &&
+                        jobj_get_u64(&sdoc, 0u, "base_version", &base_ver) &&
+                        jobj_get_u32(&sdoc, 0u, "key_epoch", &key_epoch) &&
+                        (mut_id != NULL) && (ct_b64 != NULL) &&
+                        ash_http_base64_decode(ct_b64, ct_raw, ASH_SYNC_DEV_CT_MAX, &ct_len) &&
+                        (ct_len > 0u);
+        char mut_copy[ASH_SYNC_CLIENT_MUT_MAX] = { 0 };
+        if (parse_ok && (strlen(mut_id) < sizeof(mut_copy))) {
+            snprintf(mut_copy, sizeof(mut_copy), "%s", mut_id);
+        } else {
+            parse_ok = false;
+        }
+        jdoc_free(&sdoc);
+        if (!parse_ok) {
+            free(ct_raw);
+            send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
+            return;
+        }
+
+        ash_sync_dev_put_result_t *res = (ash_sync_dev_put_result_t *)calloc(1u, sizeof(*res));
+        if (res == NULL) {
+            free(ct_raw);
+            send_json_error(sock, 500, "Internal Server Error", "storage_error", "Out of memory", NULL);
+            return;
+        }
+        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_err_t err = ash_account_put_device(srv->cfg.acc_svc, bearer, rec_id, base_ver,
+                                                   has_if_match, if_match_ver, mut_copy, key_epoch,
+                                                   deleted, ct_raw, (uint16_t)ct_len, res, &detail);
+        free(ct_raw);
+        if (err == ASH_ACC_ERR_CONFLICT) {
+            hbuf_t b = { 0 };
+            if (res->conflict_kind == ASH_SYNC_CONFLICT_EPOCH) {
+                hbuf_puts(&b, "{\"error\":\"epoch_mismatch\",\"message\":\"Key epoch changed\",\"current_cfg_epoch\":");
+                hbuf_put_u64(&b, res->current_cfg_epoch);
+                hbuf_puts(&b, ",\"cfg_key_envelope\":");
+                hbuf_put_b64(&b, res->cfg_env, res->cfg_env_len);
+                hbuf_puts(&b, "}");
+            } else {
+                hbuf_puts(&b, "{\"error\":\"version_mismatch\",\"message\":\"Version conflict\"");
+                if (res->has_server_record) {
+                    hbuf_puts(&b, ",\"server_record\":");
+                    append_sync_dev_view_json(&b, &res->server_record);
+                }
+                hbuf_puts(&b, "}");
+            }
+            free(res);
+            if (!b.oom && (b.data != NULL)) {
+                send_http_response(sock, 409, "Conflict", "application/json; charset=utf-8", b.data, b.len);
+            }
+            hbuf_free(&b);
+            return;
+        }
+        if (err != ASH_ACC_OK) {
+            free(res);
+            send_acc_error(sock, err, &detail);
+            return;
+        }
+
+        char etag[64];
+        snprintf(etag, sizeof(etag), "ETag: \"v%llu\"\r\n", (unsigned long long)res->version);
+        hbuf_t b = { 0 };
+        hbuf_puts(&b, "{\"version\":");
+        hbuf_put_u64(&b, res->version);
+        hbuf_puts(&b, ",\"sync_seq\":");
+        hbuf_put_u64(&b, res->sync_seq);
+        hbuf_puts(&b, "}");
+        free(res);
+        send_json_ok_ex(sock, etag, &b);
+        hbuf_free(&b);
+        return;
+    }
 
     if ((strcmp(method, "GET") == 0) && (strcmp(path, "/api/v1/account/meta") == 0)) {
         hbuf_t b = { 0 };
@@ -1566,6 +1795,8 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
     bool has_cl = false;
     size_t content_len = 0u;
     bool chunked = false;
+    bool has_if_match = false;
+    uint64_t if_match_ver = 0ULL;
     char bearer[128] = "";
     char xff[256] = "";
     char xreal[128] = "";
@@ -1624,6 +1855,31 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
                 size_t rlen = (hlen < sizeof(xreal)) ? hlen : (sizeof(xreal) - 1u);
                 memcpy(xreal, val_clean, rlen);
                 xreal[rlen] = '\0';
+            } else if (ascii_ci_eq(hname, "If-Match")) {
+                const char *vp = val_clean;
+                size_t vlen = hlen;
+                if ((vlen >= 2u) && (vp[0] == '"') && (vp[vlen - 1u] == '"')) {
+                    vp++;
+                    vlen -= 2u;
+                }
+                if ((vlen >= 1u) && ((vp[0] == 'v') || (vp[0] == 'V'))) {
+                    vp++;
+                    vlen--;
+                }
+                if (vlen > 0u) {
+                    bool ok_num = true;
+                    uint64_t acc = 0ULL;
+                    for (size_t i = 0u; i < vlen; ++i) {
+                        if ((vp[i] < '0') || (vp[i] > '9')) { ok_num = false; break; }
+                        uint64_t dig = (uint64_t)(uint8_t)(vp[i] - '0');
+                        if (acc > ((UINT64_MAX - dig) / 10ULL)) { ok_num = false; break; }
+                        acc = (acc * 10ULL) + dig;
+                    }
+                    if (ok_num) {
+                        has_if_match = true;
+                        if_match_ver = acc;
+                    }
+                }
             }
         }
         cur = next + 2;
@@ -1678,7 +1934,8 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
     ash_http_account_resolve_client_ip(peer, &srv->cfg.trusted_proxy, srv->cfg.trust_loopback_proxy,
                                        xff, xreal, client_ip, sizeof(client_ip));
 
-    handle_account_request(srv, sock, method, path, query, client_ip, bearer, body, content_len);
+    handle_account_request(srv, sock, method, path, query, client_ip, bearer,
+                           has_if_match, if_match_ver, body, content_len);
 
     if (body != NULL) {
         ash_secure_zero(body, content_len);
