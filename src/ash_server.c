@@ -1,4 +1,6 @@
 #include "ash_server.h"
+#include "ash_http_account.h"
+#include "ash_smtp.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -94,7 +96,33 @@ struct ash_server_s {
     ash_sock_t        metrics_fd;
     ash_thread_t      maint_thread;
     bool              started;
+
+    uint16_t            bound_account_port;
+    ash_smtp_cfg_t      smtp_cfg;
+    ash_account_svc_t  *acc_svc;
+    ash_http_account_t *acc_http;
 };
+
+static bool srv_send_otp_smtp(const char *email,
+                              ash_acc_otp_purpose_t purpose,
+                              const char *code6,
+                              void *user_ctx) {
+    const ash_server_t *srv = (const ash_server_t *)user_ctx;
+    if ((srv == NULL) || (srv->smtp_cfg.server == NULL) || (srv->smtp_cfg.server[0] == '\0')) {
+        return false;
+    }
+    return ash_smtp_send_otp(&srv->smtp_cfg, email, purpose, code6);
+}
+
+static void srv_on_otp_issued(const char *email,
+                              ash_acc_otp_purpose_t purpose,
+                              const char *code6,
+                              void *user_ctx) {
+    const ash_server_t *srv = (const ash_server_t *)user_ctx;
+    if ((srv != NULL) && (srv->cfg.account_on_otp_cb != NULL)) {
+        srv->cfg.account_on_otp_cb(email, purpose, code6, srv->cfg.account_on_otp_ctx);
+    }
+}
 
 void ash_server_cfg_defaults(ash_server_cfg_t *cfg) {
     if (cfg == NULL) return;
@@ -134,6 +162,10 @@ void ash_server_cfg_defaults(ash_server_cfg_t *cfg) {
     cfg->node_tier_max    = (uint8_t)ASH_TIER_VIP;
     cfg->node_pool_id     = 0u;
     cfg->region_id        = 1u;
+
+    cfg->account_port              = 0u;
+    cfg->account_bind_ip           = "127.0.0.1";
+    cfg->account_trust_loopback_proxy = true;
 }
 
 static bool sock_would_block(void) {
@@ -1535,6 +1567,13 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
     uint64_t rss       = ash_rss_bytes();
     double   cpu_s     = ash_cpu_seconds();
 
+    uint64_t acc_users = 0ULL;
+    uint64_t acc_auth_fail = 0ULL;
+    uint64_t acc_rate_lim = 0ULL;
+    if (srv->acc_svc != NULL) {
+        ash_account_get_metrics(srv->acc_svc, &acc_users, &acc_auth_fail, &acc_rate_lim);
+    }
+
     int n = snprintf(buf, cap,
         "# TYPE ash_online_hosts gauge\n"
         "ash_online_hosts %u\n"
@@ -1568,6 +1607,12 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
         "ash_guard_dropped_penalty_total %llu\n"
         "# TYPE ash_tcp_backpressure_drops_total counter\n"
         "ash_tcp_backpressure_drops_total %llu\n"
+        "# TYPE ash_account_users_total gauge\n"
+        "ash_account_users_total %llu\n"
+        "# TYPE ash_account_auth_failures_total counter\n"
+        "ash_account_auth_failures_total %llu\n"
+        "# TYPE ash_account_rate_limited_total counter\n"
+        "ash_account_rate_limited_total %llu\n"
         "# TYPE ash_process_rss_bytes gauge\n"
         "ash_process_rss_bytes %llu\n"
         "# TYPE ash_process_cpu_seconds_total counter\n"
@@ -1586,6 +1631,9 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
         (unsigned long long)drop_rate,
         (unsigned long long)drop_pen,
         (unsigned long long)drop_tcp,
+        (unsigned long long)acc_users,
+        (unsigned long long)acc_auth_fail,
+        (unsigned long long)acc_rate_lim,
         (unsigned long long)rss,
         cpu_s
     );
@@ -1607,8 +1655,8 @@ static void serve_metrics_once(ash_server_t *srv) {
         int r = tcp_recv_nowait(c, (uint8_t *)req, sizeof(req) - 1u);
         if (r > 0) {
             req[r] = '\0';
-            char body[2048];
-            char resp[2560];
+            char body[3072];
+            char resp[4096];
             if (strncmp(req, "GET /healthz", 12u) == 0) {
                 const char *mstr = (srv->cfg.mode == ASH_MODE_ID) ? "id"
                                  : (srv->cfg.mode == ASH_MODE_RELAY) ? "relay" : "all";
@@ -1918,6 +1966,48 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
         }
     }
 
+    if (cfg->account_port != 0u) {
+        srv->smtp_cfg.server = cfg->smtp_server;
+        srv->smtp_cfg.from   = ((cfg->smtp_from != NULL) && (cfg->smtp_from[0] != '\0'))
+                             ? cfg->smtp_from : "noreply@ashdesk.local";
+        srv->smtp_cfg.user   = cfg->smtp_user;
+        srv->smtp_cfg.pass   = cfg->smtp_pass;
+
+        ash_account_cfg_t acfg;
+        ash_account_cfg_defaults(&acfg);
+        acfg.db_path = ((cfg->account_db_path != NULL) && (cfg->account_db_path[0] != '\0'))
+                     ? cfg->account_db_path : "accounts.db";
+        acfg.pbkdf2_iters           = cfg->account_pbkdf2_iters;
+        acfg.allow_otp_without_smtp = cfg->account_allow_otp_without_smtp;
+        acfg.send_otp_fn            = ((cfg->smtp_server != NULL) && (cfg->smtp_server[0] != '\0'))
+                                    ? srv_send_otp_smtp : NULL;
+        acfg.on_otp_issued          = (cfg->account_on_otp_cb != NULL) ? srv_on_otp_issued : NULL;
+        acfg.user_ctx               = srv;
+
+        srv->acc_svc = ash_account_create(&acfg);
+        if (srv->acc_svc == NULL) {
+            ash_server_destroy(srv);
+            return NULL;
+        }
+
+        ash_http_account_cfg_t hcfg;
+        ash_http_account_cfg_defaults(&hcfg);
+        hcfg.bind_ip              = cfg->account_bind_ip;
+        hcfg.port                 = cfg->account_port;
+        hcfg.trusted_proxy        = cfg->trusted_proxy;
+        hcfg.trust_loopback_proxy = cfg->account_trust_loopback_proxy;
+        hcfg.acc_svc              = srv->acc_svc;
+        hcfg.terms_url            = cfg->terms_url;
+        hcfg.privacy_url          = cfg->privacy_url;
+
+        srv->acc_http = ash_http_account_start(&hcfg);
+        if (srv->acc_http == NULL) {
+            ash_server_destroy(srv);
+            return NULL;
+        }
+        srv->bound_account_port = ash_http_account_port(srv->acc_http);
+    }
+
     return srv;
 }
 
@@ -1952,6 +2042,10 @@ bool ash_server_start(ash_server_t *srv) {
 void ash_server_stop(ash_server_t *srv) {
     if ((srv == NULL) || !srv->started) return;
     ash_atomic_store(&srv->running, 0ULL);
+    if (srv->acc_http != NULL) {
+        ash_http_account_stop(srv->acc_http);
+        srv->acc_http = NULL;
+    }
     ash_thread_join(&srv->maint_thread);
     for (uint32_t i = 0u; i < srv->num_workers; ++i) {
         ash_thread_join(&srv->workers[i].thread);
@@ -1963,6 +2057,15 @@ void ash_server_destroy(ash_server_t *srv) {
     if (srv == NULL) return;
     if (srv->started) {
         ash_server_stop(srv);
+    }
+
+    if (srv->acc_http != NULL) {
+        ash_http_account_stop(srv->acc_http);
+        srv->acc_http = NULL;
+    }
+    if (srv->acc_svc != NULL) {
+        ash_account_destroy(srv->acc_svc);
+        srv->acc_svc = NULL;
     }
 
     if (srv->metrics_fd != ASH_INVALID_SOCK) {
@@ -2017,6 +2120,10 @@ uint16_t ash_server_ws_port(const ash_server_t *srv) {
 
 uint16_t ash_server_metrics_port(const ash_server_t *srv) {
     return (srv != NULL) ? srv->bound_metrics_port : 0u;
+}
+
+uint16_t ash_server_account_port(const ash_server_t *srv) {
+    return (srv != NULL) ? srv->bound_account_port : 0u;
 }
 
 size_t ash_server_allocated_bytes(const ash_server_t *srv) {

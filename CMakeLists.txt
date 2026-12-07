@@ -38,6 +38,8 @@ add_library(ash_core STATIC
   src/ash_registry.c
   src/ash_relay.c
   src/ash_account.c
+  src/ash_smtp.c
+  src/ash_http_account.c
   src/ash_server.c
 )
 target_include_directories(ash_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -107,6 +109,7 @@ if(ASH_HAVE_GTEST)
     tests/gtest_crypto_wire.cpp
     tests/gtest_registry_relay.cpp
     tests/gtest_account.cpp
+    tests/gtest_account_http.cpp
     tests/gtest_e2e_server.cpp
   )
   target_link_libraries(ash_gtest PRIVATE GTest::gtest_main ash_core)

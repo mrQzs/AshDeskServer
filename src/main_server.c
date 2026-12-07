@@ -10,6 +10,7 @@
 #endif
 
 static ash_atomic_u64 g_stop_flag;
+static char g_smtp_pass_buf[256];
 
 #ifdef _WIN32
 static BOOL WINAPI on_ctrl_handler(DWORD ctrl_type) {
@@ -60,6 +61,19 @@ static bool load_hex_key_file(const char *path, uint8_t out_key[32]) {
     return ash_hex_decode(hex, out_key, 32u);
 }
 
+static bool load_secret_line_file(const char *path, char *out, size_t cap) {
+    if ((path == NULL) || (out == NULL) || (cap < 2u)) return false;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return false;
+    size_t n = fread(out, 1u, cap - 1u, f);
+    fclose(f);
+    while ((n > 0u) && ((out[n - 1u] == '\n') || (out[n - 1u] == '\r') || (out[n - 1u] == ' '))) {
+        n -= 1u;
+    }
+    out[n] = '\0';
+    return n > 0u;
+}
+
 static void print_usage(void) {
     fprintf(stderr,
         "用法: ash_server [选项]\n"
@@ -95,6 +109,15 @@ static void print_usage(void) {
         "  --server-key <64位HEX>       服务器身份 Ed25519 私钥种子（32 字节 HEX）\n"
         "  --server-key-file <文件>     服务器身份私钥文件（不存在时自动生成 0600 文件）\n"
         "  --require-key                拒绝未携带或密钥不匹配的 0xE3 客户端（须配公钥）\n"
+        "  --account-port <N>           账号与端到端同步 HTTP 监听端口（默认 0 关闭，建议 18389 配 HTTPS 反代）\n"
+        "  --account-bind <IP>          账号 HTTP 绑定地址（默认 127.0.0.1）\n"
+        "  --account-db <文件>          账号持久化快照路径（默认工作目录下 accounts.db）\n"
+        "  --smtp-server <IP:Port>      验证码 SMTP 服务器（如 127.0.0.1:25）\n"
+        "  --smtp-from <邮箱>           验证码邮件发件人地址\n"
+        "  --smtp-user <账号>           可选 SMTP AUTH PLAIN 用户名\n"
+        "  --smtp-pass-file <文件>      可选 SMTP AUTH PLAIN 密码文件\n"
+        "  --terms-url <URL>            /api/v1/account/meta 返回的用户协议链接\n"
+        "  --privacy-url <URL>          /api/v1/account/meta 返回的隐私政策链接\n"
         "  --stats-interval <秒>        控制台统计输出周期（默认 10，0=关闭）\n",
         (unsigned)ASH_DEFAULT_UDP_PORT
     );
@@ -209,6 +232,26 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
                 ash_skey_encode_pub(pub, b64);
                 printf("已生成服务器密钥文件 %s，公钥=%s\n", v, b64);
             }
+        } else if (strcmp(a, "--account-port") == 0) {
+            if (!parse_u32_strict(v, &u) || (u > 65535u)) return false;
+            cfg->account_port = (uint16_t)u;
+        } else if (strcmp(a, "--account-bind") == 0) {
+            cfg->account_bind_ip = v;
+        } else if (strcmp(a, "--account-db") == 0) {
+            cfg->account_db_path = v;
+        } else if (strcmp(a, "--smtp-server") == 0) {
+            cfg->smtp_server = v;
+        } else if (strcmp(a, "--smtp-from") == 0) {
+            cfg->smtp_from = v;
+        } else if (strcmp(a, "--smtp-user") == 0) {
+            cfg->smtp_user = v;
+        } else if (strcmp(a, "--smtp-pass-file") == 0) {
+            if (!load_secret_line_file(v, g_smtp_pass_buf, sizeof(g_smtp_pass_buf))) return false;
+            cfg->smtp_pass = g_smtp_pass_buf;
+        } else if (strcmp(a, "--terms-url") == 0) {
+            cfg->terms_url = v;
+        } else if (strcmp(a, "--privacy-url") == 0) {
+            cfg->privacy_url = v;
         } else if (strcmp(a, "--stats-interval") == 0) {
             if (!parse_u32_strict(v, out_stats_sec)) return false;
         } else {
@@ -255,13 +298,14 @@ int main(int argc, char **argv) {
     const char *mode_name = (cfg.mode == ASH_MODE_ID) ? "ID/信令服务"
                           : (cfg.mode == ASH_MODE_RELAY) ? "Relay/中继服务"
                           : "All-in-One 信令+中继";
-    printf("AshDeskServer 已启动 [%s]：UDP=%u（探测=%u） TCP=%u WS=%u Metrics=%u 预分配表内存=%.2f MB\n",
+    printf("AshDeskServer 已启动 [%s]：UDP=%u（探测=%u） TCP=%u WS=%u Metrics=%u AccountHTTP=%u 预分配表内存=%.2f MB\n",
            mode_name,
            (unsigned)ash_server_udp_port(srv),
            (unsigned)ash_server_probe_port(srv),
            (unsigned)ash_server_tcp_port(srv),
            (unsigned)ash_server_ws_port(srv),
            (unsigned)ash_server_metrics_port(srv),
+           (unsigned)ash_server_account_port(srv),
            (double)ash_server_allocated_bytes(srv) / (1024.0 * 1024.0));
     {
         uint8_t spub[ASH_ED25519_PUB_LEN];
@@ -285,6 +329,7 @@ int main(int argc, char **argv) {
 
     printf("收到退出信号，正在优雅关闭...\n");
     ash_server_destroy(srv);
+    ash_secure_zero(g_smtp_pass_buf, sizeof(g_smtp_pass_buf));
     ash_net_cleanup();
     return 0;
 }
