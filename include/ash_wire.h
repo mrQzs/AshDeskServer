@@ -390,11 +390,12 @@ bool   ash_parse_node_hb(const uint8_t *buf, size_t len,
                          const uint8_t cluster_secret[32],
                          ash_msg_node_hb_t *out);
 
-/* ---------------- TCP 443 Framing (RFC 4571 / TLS 1.2+ AppData / HTTP Upgrade) ---------------- */
+/* ---------------- TCP 443 Framing (RFC 4571 / TLS 1.2+ AppData / HTTP Upgrade / RFC 6455 WS) ---------------- */
 typedef enum {
-    ASH_TCP_FRAME_UNKNOWN = 0,
-    ASH_TCP_FRAME_RFC4571 = 1,  /* [len_be16][payload] */
-    ASH_TCP_FRAME_TLS_APP = 2   /* [0x17 0x03 0x03 len_be16][payload] */
+    ASH_TCP_FRAME_UNKNOWN   = 0,
+    ASH_TCP_FRAME_RFC4571   = 1, /* [len_be16][payload] */
+    ASH_TCP_FRAME_TLS_APP   = 2, /* [0x17 0x03 0x03 len_be16][payload] */
+    ASH_TCP_FRAME_WEBSOCKET = 3  /* RFC 6455 binary frames (server->client unmasked, 2..4 B hdr) */
 } ash_tcp_frame_mode_t;
 
 size_t ash_tcp_frame_encode(ash_tcp_frame_mode_t mode,
@@ -407,6 +408,22 @@ int ash_tcp_frame_decode(ash_tcp_frame_mode_t *inout_mode,
                          const uint8_t *in, size_t in_len,
                          const uint8_t **out_payload, size_t *out_payload_len,
                          bool *out_need_http_101);
+
+/* RFC 6455 HTTP Upgrade parser + Sec-WebSocket-Accept response generator (A2-01).
+ * Returns >0 consumed bytes if valid WebSocket upgrade, 0 if incomplete, -1 if not WS or invalid. */
+int ash_ws_accept_handshake(const uint8_t *in, size_t in_len,
+                            char *out_101, size_t out_cap,
+                            ash_ep_t *opt_real_ip);
+
+/* Decodes one client->server masked RFC 6455 frame (FIN=1, RSV=0, MASK=1, len<=ASH_MAX_FRAME_PAYLOAD).
+ * Returns >0 consumed bytes, 0 if incomplete, -1 on protocol violation or oversized length. */
+int ash_ws_frame_decode(const uint8_t *in, size_t in_len,
+                        uint8_t *out_payload, size_t out_cap,
+                        size_t *out_len, uint8_t *out_opcode);
+
+/* Encodes an unmasked server->client WebSocket control frame (0x8 Pong / 0x8 Close). */
+size_t ash_ws_encode_ctrl(uint8_t opcode, const uint8_t *payload, size_t payload_len,
+                          uint8_t *out, size_t cap);
 
 #ifdef __cplusplus
 }

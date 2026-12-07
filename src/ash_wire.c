@@ -1191,6 +1191,21 @@ size_t ash_tcp_frame_encode(ash_tcp_frame_mode_t mode,
         (payload_len > ASH_MAX_FRAME_PAYLOAD)) {
         return 0u;
     }
+    if (mode == ASH_TCP_FRAME_WEBSOCKET) {
+        if (payload_len <= 125u) {
+            if (cap < (2u + payload_len)) return 0u;
+            out[0] = 0x82u; /* FIN=1, Opcode=Binary */
+            out[1] = (uint8_t)payload_len;
+            memcpy(out + 2u, payload, payload_len);
+            return 2u + payload_len;
+        }
+        if (cap < (4u + payload_len)) return 0u;
+        out[0] = 0x82u;
+        out[1] = 126u;
+        ash_put_be16(out + 2u, (uint16_t)payload_len);
+        memcpy(out + 4u, payload, payload_len);
+        return 4u + payload_len;
+    }
     if (mode == ASH_TCP_FRAME_TLS_APP) {
         if (cap < (5u + payload_len)) return 0u;
         out[0] = 0x17u; /* TLS ApplicationData */
@@ -1220,8 +1235,8 @@ int ash_tcp_frame_decode(ash_tcp_frame_mode_t *inout_mode,
         /* Auto-detect HTTP Upgrade / CONNECT preface vs TLS 0x17 record vs RFC 4571 */
         if ((in[0] == (uint8_t)'G') || (in[0] == (uint8_t)'C')) {
             if (in_len < 4u) return 0;
-            /* Scan for "\r\n\r\n" up to 1024 bytes */
-            size_t limit = (in_len < 1024u) ? in_len : 1024u;
+            /* Scan for "\r\n\r\n" up to 2048 bytes (supports Nginx/Cloudflare proxy headers) */
+            size_t limit = (in_len < 2048u) ? in_len : 2048u;
             for (size_t i = 0u; (i + 3u) < limit; ++i) {
                 if ((in[i] == '\r') && (in[i + 1u] == '\n') &&
                     (in[i + 2u] == '\r') && (in[i + 3u] == '\n')) {
@@ -1232,7 +1247,7 @@ int ash_tcp_frame_decode(ash_tcp_frame_mode_t *inout_mode,
                     return (int)(i + 4u);
                 }
             }
-            return (in_len >= 1024u) ? -1 : 0;
+            return (in_len >= 2048u) ? -1 : 0;
         }
         if (in[0] == 0x17u) {
             *inout_mode = ASH_TCP_FRAME_TLS_APP;
@@ -1259,4 +1274,202 @@ int ash_tcp_frame_decode(ash_tcp_frame_mode_t *inout_mode,
     *out_payload     = in + 2u;
     *out_payload_len = (size_t)plen;
     return (int)(2u + (size_t)plen);
+}
+
+static bool ci_eq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0u; i < n; ++i) {
+        uint8_t ca = (uint8_t)a[i];
+        uint8_t cb = (uint8_t)b[i];
+        if ((ca >= (uint8_t)'A') && (ca <= (uint8_t)'Z')) ca = (uint8_t)(ca + 32u);
+        if ((cb >= (uint8_t)'A') && (cb <= (uint8_t)'Z')) cb = (uint8_t)(cb + 32u);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool header_has_token(const char *val, size_t val_len, const char *tok) {
+    const size_t tok_len = strlen(tok);
+    size_t i = 0u;
+    while (i < val_len) {
+        while ((i < val_len) && ((val[i] == ' ') || (val[i] == '\t') || (val[i] == ','))) ++i;
+        size_t start = i;
+        while ((i < val_len) && (val[i] != ',')) ++i;
+        size_t end = i;
+        while ((end > start) && ((val[end - 1u] == ' ') || (val[end - 1u] == '\t'))) --end;
+        if (((end - start) == tok_len) && ci_eq_n(val + start, tok, tok_len)) return true;
+    }
+    return false;
+}
+
+int ash_ws_accept_handshake(const uint8_t *in, size_t in_len,
+                            char *out_101, size_t out_cap,
+                            ash_ep_t *opt_real_ip) {
+    if (opt_real_ip != NULL) memset(opt_real_ip, 0, sizeof(*opt_real_ip));
+    if ((in == NULL) || (out_101 == NULL) || (out_cap == 0u)) return -1;
+    if (in_len == 0u) return 0;
+    if (in[0] != (uint8_t)'G') return -1;
+    if (in_len < 4u) return 0;
+    if (memcmp(in, "GET ", 4u) != 0) return -1;
+
+    size_t limit = (in_len < 2048u) ? in_len : 2048u;
+    size_t hdr_end = 0u;
+    for (size_t i = 0u; (i + 3u) < limit; ++i) {
+        if ((in[i] == '\r') && (in[i + 1u] == '\n') &&
+            (in[i + 2u] == '\r') && (in[i + 3u] == '\n')) {
+            hdr_end = i + 4u;
+            break;
+        }
+    }
+    if (hdr_end == 0u) {
+        return (in_len >= 2048u) ? -1 : 0;
+    }
+
+    const char *req = (const char *)in;
+    size_t line_end = 0u;
+    while ((line_end + 1u < hdr_end) && !((req[line_end] == '\r') && (req[line_end + 1u] == '\n'))) {
+        line_end += 1u;
+    }
+    /* Minimal HTTP/1.x request-line validation */
+    bool has_http1 = false;
+    for (size_t i = 4u; (i + 8u) <= line_end; ++i) {
+        if (memcmp(req + i, " HTTP/1.", 8u) == 0) { has_http1 = true; break; }
+    }
+    if (!has_http1) return -1;
+
+    bool has_upgrade = false;
+    bool has_conn_upg = false;
+    bool version_ok = true;
+    char ws_key[32];
+    bool has_key = false;
+    char x_real_ip[128];
+    bool has_real_ip = false;
+    char x_fwd_for[128];
+    bool has_fwd_for = false;
+
+    size_t pos = line_end + 2u;
+    while ((pos + 2u) <= (hdr_end - 2u)) {
+        size_t eol = pos;
+        while ((eol + 1u < hdr_end) && !((req[eol] == '\r') && (req[eol + 1u] == '\n'))) {
+            eol += 1u;
+        }
+        const char *colon = (const char *)memchr(req + pos, ':', eol - pos);
+        if (colon != NULL) {
+            size_t nlen = (size_t)(colon - (req + pos));
+            const char *v = colon + 1;
+            size_t vlen = (size_t)((req + eol) - v);
+            while ((vlen > 0u) && ((*v == ' ') || (*v == '\t'))) { ++v; --vlen; }
+            while ((vlen > 0u) && ((v[vlen - 1u] == ' ') || (v[vlen - 1u] == '\t'))) --vlen;
+
+            if ((nlen == 7u) && ci_eq_n(req + pos, "upgrade", 7u)) {
+                has_upgrade = header_has_token(v, vlen, "websocket");
+            } else if ((nlen == 10u) && ci_eq_n(req + pos, "connection", 10u)) {
+                has_conn_upg = header_has_token(v, vlen, "upgrade");
+            } else if ((nlen == 17u) && ci_eq_n(req + pos, "sec-websocket-key", 17u)) {
+                if ((vlen == 24u) && (vlen < sizeof(ws_key))) {
+                    memcpy(ws_key, v, vlen);
+                    ws_key[vlen] = '\0';
+                    uint8_t raw16[16];
+                    if (ash_base64_decode_exact(ws_key, raw16, sizeof(raw16))) has_key = true;
+                }
+            } else if ((nlen == 21u) && ci_eq_n(req + pos, "sec-websocket-version", 21u)) {
+                version_ok = (vlen == 2u) && (v[0] == '1') && (v[1] == '3');
+            } else if ((nlen == 9u) && ci_eq_n(req + pos, "x-real-ip", 9u)) {
+                if ((vlen > 0u) && (vlen < sizeof(x_real_ip))) {
+                    memcpy(x_real_ip, v, vlen);
+                    x_real_ip[vlen] = '\0';
+                    has_real_ip = true;
+                }
+            } else if ((nlen == 15u) && ci_eq_n(req + pos, "x-forwarded-for", 15u)) {
+                const char *comma = (const char *)memchr(v, ',', vlen);
+                size_t flen = (comma != NULL) ? (size_t)(comma - v) : vlen;
+                while ((flen > 0u) && ((v[flen - 1u] == ' ') || (v[flen - 1u] == '\t'))) --flen;
+                if ((flen > 0u) && (flen < sizeof(x_fwd_for))) {
+                    memcpy(x_fwd_for, v, flen);
+                    x_fwd_for[flen] = '\0';
+                    has_fwd_for = true;
+                }
+            }
+        }
+        pos = eol + 2u;
+    }
+
+    if (!has_upgrade || !has_conn_upg || !has_key || !version_ok) return -1;
+
+    static const char k_guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    char concat[64];
+    memcpy(concat, ws_key, 24u);
+    memcpy(concat + 24u, k_guid, 36u);
+    uint8_t sha1[ASH_SHA1_BYTES];
+    ash_sha1(concat, 60u, sha1);
+    char accept_b64[32];
+    if (ash_base64_encode(sha1, sizeof(sha1), true, accept_b64, sizeof(accept_b64)) == 0u) return -1;
+
+    int wn = snprintf(out_101, out_cap,
+                      "HTTP/1.1 101 Switching Protocols\r\n"
+                      "Upgrade: websocket\r\n"
+                      "Connection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: %s\r\n\r\n",
+                      accept_b64);
+    if ((wn <= 0) || ((size_t)wn >= out_cap)) return -1;
+
+    if (opt_real_ip != NULL) {
+        const char *cand_ip = has_real_ip ? x_real_ip : (has_fwd_for ? x_fwd_for : NULL);
+        if (cand_ip != NULL) {
+            ash_ep_t tmp;
+            if (ash_ep_parse(cand_ip, 1u, &tmp)) {
+                tmp.port = 0u;
+                *opt_real_ip = tmp;
+            }
+        }
+    }
+    return (int)hdr_end;
+}
+
+int ash_ws_frame_decode(const uint8_t *in, size_t in_len,
+                        uint8_t *out_payload, size_t out_cap,
+                        size_t *out_len, uint8_t *out_opcode) {
+    if ((in == NULL) || (out_payload == NULL) || (out_len == NULL) || (out_opcode == NULL)) return -1;
+    if (in_len < 2u) return 0;
+
+    const bool fin = (in[0] & 0x80u) != 0u;
+    const uint8_t rsv = (uint8_t)(in[0] & 0x70u);
+    const uint8_t opcode = (uint8_t)(in[0] & 0x0Fu);
+    if (!fin || (rsv != 0u)) return -1;
+    if ((opcode != 0x2u) && (opcode != 0x8u) && (opcode != 0x9u) && (opcode != 0xAu)) return -1;
+
+    const bool masked = (in[1] & 0x80u) != 0u;
+    const uint8_t len7 = (uint8_t)(in[1] & 0x7Fu);
+    if (!masked || (len7 == 127u)) return -1;
+
+    size_t hdr_len = 2u;
+    size_t plen = len7;
+    if (len7 == 126u) {
+        if (in_len < 4u) return 0;
+        plen = (size_t)ash_get_be16(in + 2u);
+        if ((plen < 126u) || (plen > ASH_MAX_FRAME_PAYLOAD)) return -1;
+        hdr_len = 4u;
+    }
+    if ((opcode >= 0x8u) && (plen > 125u)) return -1;
+    if (plen > out_cap) return -1;
+
+    const size_t total = hdr_len + 4u + plen;
+    if (in_len < total) return 0;
+
+    const uint8_t *mask = in + hdr_len;
+    const uint8_t *src = in + hdr_len + 4u;
+    for (size_t i = 0u; i < plen; ++i) {
+        out_payload[i] = (uint8_t)(src[i] ^ mask[i & 3u]);
+    }
+    *out_len = plen;
+    *out_opcode = opcode;
+    return (int)total;
+}
+
+size_t ash_ws_encode_ctrl(uint8_t opcode, const uint8_t *payload, size_t payload_len,
+                          uint8_t *out, size_t cap) {
+    if ((out == NULL) || (payload_len > 125u) || (cap < (2u + payload_len))) return 0u;
+    out[0] = (uint8_t)(0x80u | (opcode & 0x0Fu));
+    out[1] = (uint8_t)payload_len;
+    if ((payload_len > 0u) && (payload != NULL)) memcpy(out + 2u, payload, payload_len);
+    return 2u + payload_len;
 }

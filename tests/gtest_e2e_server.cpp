@@ -1241,3 +1241,221 @@ TEST_F(ServerEnv, ServerKeyPinningRejectsBadKeyAndSignsReplies) {
     ash_sock_close(c);
     ash_server_destroy(srv);
 }
+
+namespace {
+
+bool ws_client_upgrade(ash_sock_t s, const char *extra_hdr) {
+    char req[512];
+    int rn = std::snprintf(req, sizeof(req),
+                           "GET /ws HTTP/1.1\r\n"
+                           "Host: 127.0.0.1\r\n"
+                           "Upgrade: websocket\r\n"
+                           "Connection: Upgrade\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                           "Sec-WebSocket-Version: 13\r\n%s\r\n",
+                           extra_hdr ? extra_hdr : "");
+    if (rn <= 0 || !send_all_tcp(s, (const uint8_t *)req, (size_t)rn)) return false;
+
+    char resp[512];
+    size_t got = 0u;
+    while (got + 1u < sizeof(resp)) {
+#ifdef _WIN32
+        int r = recv(s, resp + got, 1, 0);
+#else
+        int r = (int)recv(s, resp + got, 1u, 0);
+#endif
+        if (r <= 0) return false;
+        got += (size_t)r;
+        resp[got] = '\0';
+        if (std::strstr(resp, "\r\n\r\n") != nullptr) break;
+    }
+    return std::strstr(resp, "HTTP/1.1 101") != nullptr &&
+           std::strstr(resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != nullptr;
+}
+
+bool ws_send_cli_frame(ash_sock_t s, uint8_t opcode, const uint8_t *pl, size_t plen) {
+    uint8_t wire[8u + ASH_MAX_FRAME_PAYLOAD];
+    size_t n = 0u;
+    wire[n++] = (uint8_t)(0x80u | (opcode & 0x0Fu));
+    if (plen <= 125u) {
+        wire[n++] = (uint8_t)(0x80u | plen);
+    } else {
+        wire[n++] = 0x80u | 126u;
+        ash_put_be16(wire + n, (uint16_t)plen);
+        n += 2u;
+    }
+    const uint8_t mask[4] = { 0x12u, 0x34u, 0x56u, 0x78u };
+    std::memcpy(wire + n, mask, 4u);
+    n += 4u;
+    for (size_t i = 0u; i < plen; ++i) {
+        wire[n++] = (uint8_t)(pl[i] ^ mask[i & 3u]);
+    }
+    return send_all_tcp(s, wire, n);
+}
+
+bool ws_recv_srv_frame(ash_sock_t s, uint8_t *out_op, uint8_t *out_pl, size_t cap, size_t *out_len) {
+    uint8_t h[2];
+    if (!recv_exact_tcp(s, h, 2u)) return false;
+    *out_op = (uint8_t)(h[0] & 0x0Fu);
+    if ((h[1] & 0x80u) != 0u) return false; /* server->client must be unmasked */
+    size_t plen = (size_t)(h[1] & 0x7Fu);
+    if (plen == 126u) {
+        uint8_t ext[2];
+        if (!recv_exact_tcp(s, ext, 2u)) return false;
+        plen = (size_t)ash_get_be16(ext);
+    } else if (plen == 127u) {
+        return false;
+    }
+    if (plen > cap) return false;
+    if (plen > 0u && !recv_exact_tcp(s, out_pl, plen)) return false;
+    *out_len = plen;
+    return true;
+}
+
+} /* namespace */
+
+TEST_F(ServerEnv, WebSocketToUdpAndWebSocketToWebSocketRelay) {
+    ash_server_cfg_t cfg;
+    ash_server_cfg_defaults(&cfg);
+    cfg.bind_ip  = "127.0.0.1";
+    cfg.udp_port = 0u;
+    cfg.tcp_port = 65535u;
+    cfg.ws_port  = 65535u;
+
+    ash_server_t *srv = ash_server_create(&cfg);
+    ASSERT_NE(srv, nullptr);
+    ASSERT_TRUE(ash_server_start(srv));
+    ASSERT_NE(ash_server_tcp_port(srv), 0u);
+    ASSERT_NE(ash_server_ws_port(srv), 0u);
+
+    const struct sockaddr_in udp_sa = loopback_to(ash_server_udp_port(srv));
+
+    /* 1. Host connects via RFC 6455 WebSocket on tcp_port (shared port auto-detect) */
+    ash_sock_t h_ws = connect_blocking_tcp(ash_server_tcp_port(srv));
+    ASSERT_NE(h_ws, ASH_INVALID_SOCK);
+    ASSERT_TRUE(ws_client_upgrade(h_ws, nullptr));
+
+    /* Ping -> Pong check */
+    const uint8_t ping_pl[4] = { 'p', 'i', 'n', 'g' };
+    ASSERT_TRUE(ws_send_cli_frame(h_ws, 0x9u, ping_pl, sizeof(ping_pl)));
+    uint8_t op = 0u, rx_pl[ASH_MAX_FRAME_PAYLOAD];
+    size_t rx_len = 0u;
+    ASSERT_TRUE(ws_recv_srv_frame(h_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    EXPECT_EQ(op, 0x0Au);
+    ASSERT_EQ(rx_len, sizeof(ping_pl));
+    EXPECT_EQ(std::memcmp(rx_pl, ping_pl, sizeof(ping_pl)), 0);
+
+    ash_rdv1_msg_t reg;
+    std::memset(&reg, 0, sizeof(reg));
+    reg.type       = ASH_RDV1_REG;
+    reg.host_flags = ASH_HF_DTLS_READY | ASH_HF_CAP_OK;
+    reg.ncand      = 1u;
+    std::strcpy(reg.name, "ws-host-01");
+    ASSERT_TRUE(ash_ep_parse("127.0.0.1:44100", 0u, &reg.cand[0]));
+    uint8_t pkt[512];
+    size_t rn = ash_rdv1_build(pkt, sizeof(pkt), &reg);
+    ASSERT_GT(rn, 0u);
+    ASSERT_TRUE(ws_send_cli_frame(h_ws, 0x2u, pkt, rn));
+    ASSERT_TRUE(ws_recv_srv_frame(h_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    EXPECT_EQ(op, 0x02u);
+    ash_rdv1_msg_t reg_ok;
+    ASSERT_TRUE(ash_rdv1_parse(rx_pl, rx_len, &reg_ok));
+    EXPECT_EQ(reg_ok.type, ASH_RDV1_REG_OK);
+
+    /* 2. UDP Client LOOKUP -> heterogenous WS <-> UDP 200-packet zero-loss relay */
+    ash_sock_t c_udp = open_blocking_udp(nullptr);
+    ASSERT_NE(c_udp, ASH_INVALID_SOCK);
+    ash_rdv1_msg_t lk;
+    std::memset(&lk, 0, sizeof(lk));
+    lk.type  = ASH_RDV1_LOOKUP;
+    lk.req   = 4242u;
+    lk.ncand = 1u;
+    std::strcpy(lk.name, "ws-host-01");
+    ASSERT_TRUE(ash_ep_parse("127.0.0.1:44199", 0u, &lk.cand[0]));
+    size_t ln = ash_rdv1_build(pkt, sizeof(pkt), &lk);
+    ASSERT_GT(ln, 0u);
+    ASSERT_EQ((int)sendto(c_udp, (const char *)pkt, (ash_io_len_t)ln, 0,
+                          (const struct sockaddr *)&udp_sa, sizeof(udp_sa)), (int)ln);
+
+    uint8_t udp_rx[ASH_MAX_FRAME_PAYLOAD];
+    int ur = (int)recvfrom(c_udp, (char *)udp_rx, (ash_io_len_t)sizeof(udp_rx), 0, nullptr, nullptr);
+    ASSERT_GT(ur, 0);
+    ash_rdv1_msg_t conn_c, inc_h;
+    ASSERT_TRUE(ash_rdv1_parse(udp_rx, (size_t)ur, &conn_c));
+    EXPECT_EQ(conn_c.type, ASH_RDV1_CONN);
+
+    ASSERT_TRUE(ws_recv_srv_frame(h_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    ASSERT_TRUE(ash_rdv1_parse(rx_pl, rx_len, &inc_h));
+    EXPECT_EQ(inc_h.type, ASH_RDV1_INCOMING);
+
+    uint8_t rframe[512];
+    for (uint32_t seq = 0u; seq < 200u; ++seq) {
+        uint8_t payload[24];
+        std::memset(payload, 0xA5, sizeof(payload));
+        ash_put_be32(payload, seq);
+        size_t rlen = ash_relay_wrap(rframe, sizeof(rframe), conn_c.sess, conn_c.tok, payload, sizeof(payload));
+        ASSERT_EQ((int)sendto(c_udp, (const char *)rframe, (ash_io_len_t)rlen, 0,
+                              (const struct sockaddr *)&udp_sa, sizeof(udp_sa)), (int)rlen);
+        ASSERT_TRUE(ws_recv_srv_frame(h_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+        EXPECT_EQ(op, 0x02u);
+        uint32_t osess = 0u, otok = 99u;
+        size_t opl = ash_relay_unwrap(rx_pl, rx_len, &osess, &otok);
+        ASSERT_EQ(opl, sizeof(payload));
+        EXPECT_EQ(ash_get_be32(rx_pl + ASH_RELAY_HDR_BYTES), seq);
+    }
+
+    /* 3. WebSocket Client on dedicated ws_port + trusted X-Real-IP + WS <-> WS 200 packets */
+    ash_sock_t c_ws = connect_blocking_tcp(ash_server_ws_port(srv));
+    ASSERT_NE(c_ws, ASH_INVALID_SOCK);
+    ASSERT_TRUE(ws_client_upgrade(c_ws, "X-Real-IP: 198.51.100.77\r\n"));
+
+    ash_rdv1_msg_t nt;
+    std::memset(&nt, 0, sizeof(nt));
+    nt.type = ASH_RDV1_NAT_TEST;
+    nt.req  = 91u;
+    size_t nn = ash_rdv1_build(pkt, sizeof(pkt), &nt);
+    ASSERT_TRUE(ws_send_cli_frame(c_ws, 0x2u, pkt, nn));
+    ASSERT_TRUE(ws_recv_srv_frame(c_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    ash_rdv1_msg_t nat_ok;
+    ASSERT_TRUE(ash_rdv1_parse(rx_pl, rx_len, &nat_ok));
+    EXPECT_EQ(nat_ok.type, ASH_RDV1_NAT_OK);
+    EXPECT_EQ(nat_ok.ncand, 1u);
+    EXPECT_EQ(nat_ok.cand[0].fam, 4u);
+    EXPECT_EQ(nat_ok.cand[0].ip[0], 198u);
+    EXPECT_EQ(nat_ok.cand[0].ip[3], 77u);
+
+    lk.req = 4243u;
+    ln = ash_rdv1_build(pkt, sizeof(pkt), &lk);
+    ASSERT_TRUE(ws_send_cli_frame(c_ws, 0x2u, pkt, ln));
+    ASSERT_TRUE(ws_recv_srv_frame(c_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    ASSERT_TRUE(ash_rdv1_parse(rx_pl, rx_len, &conn_c));
+    EXPECT_EQ(conn_c.type, ASH_RDV1_CONN);
+
+    ASSERT_TRUE(ws_recv_srv_frame(h_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    ASSERT_TRUE(ash_rdv1_parse(rx_pl, rx_len, &inc_h));
+    EXPECT_EQ(inc_h.type, ASH_RDV1_INCOMING);
+
+    for (uint32_t seq = 0u; seq < 200u; ++seq) {
+        uint8_t payload[24];
+        std::memset(payload, 0x5A, sizeof(payload));
+        ash_put_be32(payload, seq);
+        size_t rlen = ash_relay_wrap(rframe, sizeof(rframe), inc_h.sess, inc_h.tok, payload, sizeof(payload));
+        ASSERT_TRUE(ws_send_cli_frame(h_ws, 0x2u, rframe, rlen));
+        ASSERT_TRUE(ws_recv_srv_frame(c_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+        EXPECT_EQ(op, 0x02u);
+        uint32_t osess = 0u, otok = 99u;
+        size_t opl = ash_relay_unwrap(rx_pl, rx_len, &osess, &otok);
+        ASSERT_EQ(opl, sizeof(payload));
+        EXPECT_EQ(ash_get_be32(rx_pl + ASH_RELAY_HDR_BYTES), seq);
+    }
+
+    /* Close frame ack */
+    ASSERT_TRUE(ws_send_cli_frame(c_ws, 0x8u, nullptr, 0u));
+    ASSERT_TRUE(ws_recv_srv_frame(c_ws, &op, rx_pl, sizeof(rx_pl), &rx_len));
+    EXPECT_EQ(op, 0x08u);
+
+    ash_sock_close(c_ws);
+    ash_sock_close(c_udp);
+    ash_sock_close(h_ws);
+    ash_server_destroy(srv);
+}

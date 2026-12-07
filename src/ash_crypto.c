@@ -1238,3 +1238,80 @@ bool ash_skey_load_or_create_file(const char *path,
     if (out_created != NULL) *out_created = true;
     return true;
 }
+
+static uint32_t sha1_rotl(uint32_t v, unsigned n) {
+    return (v << n) | (v >> (32u - n));
+}
+
+static void sha1_compress(uint32_t h[5], const uint8_t block[64]) {
+    uint32_t w[80];
+    for (unsigned i = 0u; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u] << 24u) | ((uint32_t)block[i * 4u + 1u] << 16u) |
+               ((uint32_t)block[i * 4u + 2u] << 8u) | (uint32_t)block[i * 4u + 3u];
+    }
+    for (unsigned i = 16u; i < 80u; ++i) {
+        w[i] = sha1_rotl(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (unsigned i = 0u; i < 80u; ++i) {
+        uint32_t f, k;
+        if (i < 20u) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999u;
+        } else if (i < 40u) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60u) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6u;
+        }
+        uint32_t tmp = sha1_rotl(a, 5u) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = sha1_rotl(b, 30u);
+        b = a;
+        a = tmp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+}
+
+void ash_sha1(const void *data, size_t len, uint8_t out[ASH_SHA1_BYTES]) {
+    if (out == NULL) return;
+    const uint8_t *src = (const uint8_t *)data;
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    uint8_t blk[64];
+    size_t pos = 0u;
+
+    while ((pos + 64u) <= len) {
+        sha1_compress(h, src + pos);
+        pos += 64u;
+    }
+
+    size_t rem = len - pos;
+    memset(blk, 0, sizeof(blk));
+    if ((rem > 0u) && (src != NULL)) memcpy(blk, src + pos, rem);
+    blk[rem++] = 0x80u;
+    if (rem > 56u) {
+        sha1_compress(h, blk);
+        memset(blk, 0, sizeof(blk));
+    }
+    const uint64_t bits = (uint64_t)len * 8ULL;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        blk[56u + i] = (uint8_t)((bits >> (56u - (i * 8u))) & 0xFFULL);
+    }
+    sha1_compress(h, blk);
+
+    for (unsigned i = 0u; i < 5u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)((h[i] >> 24u) & 0xFFu);
+        out[i * 4u + 1u] = (uint8_t)((h[i] >> 16u) & 0xFFu);
+        out[i * 4u + 2u] = (uint8_t)((h[i] >> 8u) & 0xFFu);
+        out[i * 4u + 3u] = (uint8_t)(h[i] & 0xFFu);
+    }
+}

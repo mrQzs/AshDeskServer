@@ -156,6 +156,18 @@ systemctl daemon-reload && systemctl enable --now ashdesk-server
 journalctl -u ashdesk-server -f        # 日志；/metrics 只在本机 127.0.0.1:18388
 ```
 
+### 6. WebSocket 与 TLS 反向代理（Nginx / Caddy）
+`ash_server` 在现有 `--tcp-port 443` 上同时自动识别 RFC 4571 裸 TCP、TLS AppData 与标准 RFC 6455 WebSocket（`/ws`）。若前面挂 Nginx / Caddy 卸载 TLS（`wss://`），可用 `--ws-port 44380` 单独监听回源 WebSocket 口，默认仅信任本机回环发来的 `X-Real-IP` / `X-Forwarded-For`（若反代在另一台内网机器上，可加 `--trusted-proxy <反代IP>`）：
+```nginx
+location /ws {
+    proxy_pass http://127.0.0.1:44380;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
 ## 许可
 
 本仓库按 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）发布：把改过的服务器拿出来对外提供服务时，要按同样的许可公开改动。

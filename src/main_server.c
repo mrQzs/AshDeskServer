@@ -67,6 +67,8 @@ static void print_usage(void) {
         "  --bind <IP>                  绑定地址（默认 :: 双栈）\n"
         "  --port <N>                   主 UDP 端口（默认 %u）\n"
         "  --tcp-port <N>               TCP 443 防火墙穿透回退端口（默认 0 关闭，建议 443）\n"
+        "  --ws-port <N>                独立 WebSocket 监听端口（默认 0 与 --tcp-port 共用，供反代分流）\n"
+        "  --trusted-proxy <IP>         信任 X-Real-IP / X-Forwarded-For 的反代 IP（默认仅回环）\n"
         "  --metrics-port <N>           Prometheus /metrics 与 /healthz 端口（默认 127.0.0.1）\n"
         "  --workers <N>                工作线程数（Linux SO_REUSEPORT，0=自动）\n"
         "  --max-hosts <N>              最大在线设备槽位（默认 65536）\n"
@@ -132,6 +134,12 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
         } else if (strcmp(a, "--tcp-port") == 0) {
             if (!parse_u32_strict(v, &u) || (u > 65535u)) return false;
             cfg->tcp_port = (uint16_t)u;
+        } else if (strcmp(a, "--ws-port") == 0) {
+            if (!parse_u32_strict(v, &u) || (u > 65535u)) return false;
+            cfg->ws_port = (uint16_t)u;
+        } else if (strcmp(a, "--trusted-proxy") == 0) {
+            if (!ash_ep_parse(v, 1u, &cfg->trusted_proxy)) return false;
+            cfg->trusted_proxy.port = 0u;
         } else if (strcmp(a, "--metrics-port") == 0) {
             if (!parse_u32_strict(v, &u) || (u > 65535u)) return false;
             cfg->metrics_port = (uint16_t)u;
@@ -247,11 +255,12 @@ int main(int argc, char **argv) {
     const char *mode_name = (cfg.mode == ASH_MODE_ID) ? "ID/信令服务"
                           : (cfg.mode == ASH_MODE_RELAY) ? "Relay/中继服务"
                           : "All-in-One 信令+中继";
-    printf("AshDeskServer 已启动 [%s]：UDP=%u（探测=%u） TCP=%u Metrics=%u 预分配表内存=%.2f MB\n",
+    printf("AshDeskServer 已启动 [%s]：UDP=%u（探测=%u） TCP=%u WS=%u Metrics=%u 预分配表内存=%.2f MB\n",
            mode_name,
            (unsigned)ash_server_udp_port(srv),
            (unsigned)ash_server_probe_port(srv),
            (unsigned)ash_server_tcp_port(srv),
+           (unsigned)ash_server_ws_port(srv),
            (unsigned)ash_server_metrics_port(srv),
            (double)ash_server_allocated_bytes(srv) / (1024.0 * 1024.0));
     {

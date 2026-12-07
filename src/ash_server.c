@@ -51,6 +51,7 @@ typedef struct {
     ash_sock_t      udp_fd;
     ash_sock_t      probe_fd;
     ash_sock_t      tcp_listen_fd;
+    ash_sock_t      ws_listen_fd;
 #ifdef __linux__
     int             ep_fd;
 #endif
@@ -66,6 +67,7 @@ struct ash_server_s {
     uint16_t          bound_udp_port;
     uint16_t          bound_probe_port;
     uint16_t          bound_tcp_port;
+    uint16_t          bound_ws_port;
     uint16_t          bound_metrics_port;
 
     bool              has_guard;
@@ -232,9 +234,9 @@ static bool tcp_send_framed(ash_server_t *srv, uint64_t conn_id,
         return false;
     }
 
-    ash_tcp_frame_mode_t mode = (sl->frame_mode == ASH_TCP_FRAME_TLS_APP)
-                                ? ASH_TCP_FRAME_TLS_APP
-                                : ASH_TCP_FRAME_RFC4571;
+    ash_tcp_frame_mode_t mode = (sl->frame_mode == ASH_TCP_FRAME_UNKNOWN)
+                                ? ASH_TCP_FRAME_RFC4571
+                                : sl->frame_mode;
     size_t flen = ash_tcp_frame_encode(mode, payload, payload_len, framed, sizeof(framed));
     if (flen == 0u) {
         ash_mutex_unlock(&sl->mu);
@@ -1096,14 +1098,30 @@ static void drain_udp_probe(ash_worker_t *w, ash_udp_txq_t *txq) {
 }
 
 /* ---------------- TCP 443 Accept & Stream Processing ---------------- */
-static void accept_tcp_clients(ash_worker_t *w) {
-    if (w->tcp_listen_fd == ASH_INVALID_SOCK) return;
+static bool is_trusted_proxy_ep(const ash_server_t *srv, const ash_ep_t *ep) {
+    if ((ep == NULL) || (ep->fam == 0u)) return false;
+    if ((ep->fam == 4u) && (ep->ip[0] == 127u)) return true;
+    if (ep->fam == 6u) {
+        bool is_lo = (ep->ip[15] == 1u);
+        for (size_t i = 0u; i < 15u; ++i) {
+            if (ep->ip[i] != 0u) { is_lo = false; break; }
+        }
+        if (is_lo) return true;
+    }
+    if (srv->cfg.trusted_proxy.fam != 0u) {
+        return ash_ep_same_ip(ep, &srv->cfg.trusted_proxy);
+    }
+    return false;
+}
+
+static void accept_tcp_from(ash_worker_t *w, ash_sock_t listen_fd) {
+    if (listen_fd == ASH_INVALID_SOCK) return;
     ash_server_t *srv = w->srv;
 
     for (unsigned k = 0u; k < 32u; ++k) {
         struct sockaddr_storage ss;
         socklen_t sl = (socklen_t)sizeof(ss);
-        ash_sock_t cfd = accept(w->tcp_listen_fd, (struct sockaddr *)&ss, &sl);
+        ash_sock_t cfd = accept(listen_fd, (struct sockaddr *)&ss, &sl);
         if (cfd == ASH_INVALID_SOCK) break;
 
         uint64_t now_us = ash_now_us();
@@ -1237,6 +1255,63 @@ static void handle_tcp_slot_io(ash_worker_t *w, uint32_t slot_idx,
 
         size_t consumed_total = 0u;
         while ((nframes < 8u) && (consumed_total < sl->rx_len)) {
+            if ((sl->frame_mode == ASH_TCP_FRAME_UNKNOWN) && (sl->buf->rx[consumed_total] == (uint8_t)'G')) {
+                char resp_101[256];
+                ash_ep_t real_ip;
+                int ws_step = ash_ws_accept_handshake(sl->buf->rx + consumed_total,
+                                                      sl->rx_len - consumed_total,
+                                                      resp_101, sizeof(resp_101), &real_ip);
+                if (ws_step == 0) break;
+                if (ws_step > 0) {
+                    consumed_total += (size_t)ws_step;
+                    sl->frame_mode = ASH_TCP_FRAME_WEBSOCKET;
+                    if ((real_ip.fam != 0u) && is_trusted_proxy_ep(srv, &sl->peer)) {
+                        real_ip.port  = sl->peer.port;
+                        real_ip.proto = 6u;
+                        sl->peer      = real_ip;
+                        peer_ep       = real_ip;
+                    }
+                    (void)tcp_send_raw_bytes(w, sl, slot_idx, (const uint8_t *)resp_101, strlen(resp_101));
+                    continue;
+                }
+            }
+
+            if (sl->frame_mode == ASH_TCP_FRAME_WEBSOCKET) {
+                size_t pl_len = 0u;
+                uint8_t op = 0u;
+                int step = ash_ws_frame_decode(sl->buf->rx + consumed_total,
+                                               sl->rx_len - consumed_total,
+                                               local_frames[nframes], ASH_MAX_FRAME_PAYLOAD,
+                                               &pl_len, &op);
+                if (step < 0) {
+                    closed_cid = tcp_close_slot_locked(srv, w, sl);
+                    closed = true;
+                    break;
+                }
+                if (step == 0) break;
+                consumed_total += (size_t)step;
+
+                if (op == 0x9u) { /* Ping -> Pong */
+                    uint8_t ctrl[132];
+                    size_t clen = ash_ws_encode_ctrl(0xAu, local_frames[nframes], pl_len, ctrl, sizeof(ctrl));
+                    if (clen > 0u) (void)tcp_send_raw_bytes(w, sl, slot_idx, ctrl, clen);
+                    continue;
+                }
+                if (op == 0x8u) { /* Close */
+                    uint8_t ctrl[4];
+                    size_t clen = ash_ws_encode_ctrl(0x8u, NULL, 0u, ctrl, sizeof(ctrl));
+                    if (clen > 0u) (void)tcp_send_raw_bytes(w, sl, slot_idx, ctrl, clen);
+                    closed_cid = tcp_close_slot_locked(srv, w, sl);
+                    closed = true;
+                    break;
+                }
+                if ((op == 0x2u) && (pl_len > 0u)) {
+                    local_lens[nframes] = pl_len;
+                    nframes += 1u;
+                }
+                continue;
+            }
+
             const uint8_t *pl = NULL;
             size_t pl_len = 0u;
             bool need_101 = false;
@@ -1330,7 +1405,9 @@ static void worker_loop(void *arg) {
             } else if (tag == 2ULL) {
                 drain_udp_probe(w, txq);
             } else if (tag == 3ULL) {
-                accept_tcp_clients(w);
+                accept_tcp_from(w, w->tcp_listen_fd);
+            } else if (tag == 4ULL) {
+                accept_tcp_from(w, w->ws_listen_fd);
             } else if ((tag & 0x10000000ULL) != 0ULL) {
                 uint32_t sidx = (uint32_t)(tag & 0x0FFFFFFFULL);
                 bool rd = (ev & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0u;
@@ -1345,7 +1422,7 @@ static void worker_loop(void *arg) {
         }
     }
 #else
-    uint32_t max_pfds = 3u + w->tcp_cap;
+    uint32_t max_pfds = 4u + w->tcp_cap;
 #ifdef _WIN32
     WSAPOLLFD *pfds = (WSAPOLLFD *)calloc(max_pfds, sizeof(WSAPOLLFD));
 #else
@@ -1372,6 +1449,10 @@ static void worker_loop(void *arg) {
         if (w->tcp_listen_fd != ASH_INVALID_SOCK) {
             pfds[n].fd = w->tcp_listen_fd; pfds[n].events = POLLRDNORM; pfds[n].revents = 0;
             pfd_map[n++] = 0x80000003u;
+        }
+        if (w->ws_listen_fd != ASH_INVALID_SOCK) {
+            pfds[n].fd = w->ws_listen_fd; pfds[n].events = POLLRDNORM; pfds[n].revents = 0;
+            pfd_map[n++] = 0x80000004u;
         }
         for (uint32_t i = 0u; i < w->tcp_cap; ++i) {
             ash_tcp_slot_t *sl = &w->tcp_slots[i];
@@ -1404,7 +1485,9 @@ static void worker_loop(void *arg) {
                 } else if (id == 0x80000002u) {
                     drain_udp_probe(w, txq);
                 } else if (id == 0x80000003u) {
-                    accept_tcp_clients(w);
+                    accept_tcp_from(w, w->tcp_listen_fd);
+                } else if (id == 0x80000004u) {
+                    accept_tcp_from(w, w->ws_listen_fd);
                 } else {
                     bool rd = (rev & (POLLRDNORM | POLLERR | POLLHUP)) != 0;
                     bool wr = (rev & POLLWRNORM) != 0;
@@ -1627,6 +1710,7 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
         srv->workers[i].udp_fd        = ASH_INVALID_SOCK;
         srv->workers[i].probe_fd      = ASH_INVALID_SOCK;
         srv->workers[i].tcp_listen_fd = ASH_INVALID_SOCK;
+        srv->workers[i].ws_listen_fd  = ASH_INVALID_SOCK;
 #ifdef __linux__
         srv->workers[i].ep_fd         = -1;
 #endif
@@ -1740,7 +1824,7 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
         ash_worker_t *w = &srv->workers[i];
         w->srv       = srv;
         w->worker_id = i;
-        w->tcp_cap   = (cfg->tcp_port != 0u) ? tcp_per_worker : 0u;
+        w->tcp_cap   = ((cfg->tcp_port != 0u) || (cfg->ws_port != 0u)) ? tcp_per_worker : 0u;
 
         if (w->tcp_cap > 0u) {
             w->tcp_slots = (ash_tcp_slot_t *)calloc(w->tcp_cap, sizeof(ash_tcp_slot_t));
@@ -1787,6 +1871,18 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
                 srv->bound_tcp_port = ash_sock_bound_port(w->tcp_listen_fd);
             }
         }
+        if (cfg->ws_port != 0u) {
+            uint16_t req_ws = (i == 0u) ? cfg->ws_port : srv->bound_ws_port;
+            if ((i == 0u) && (req_ws == 65535u)) req_ws = 0u;
+            w->ws_listen_fd = ash_tcp_listen(cfg->bind_ip, req_ws, reuse, 2048);
+            if (w->ws_listen_fd == ASH_INVALID_SOCK) {
+                ash_server_destroy(srv);
+                return NULL;
+            }
+            if (i == 0u) {
+                srv->bound_ws_port = ash_sock_bound_port(w->ws_listen_fd);
+            }
+        }
 
 #ifdef __linux__
         w->ep_fd = epoll_create1(0);
@@ -1806,6 +1902,10 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
         if (w->tcp_listen_fd != ASH_INVALID_SOCK) {
             ev.data.u64 = 3ULL;
             (void)epoll_ctl(w->ep_fd, EPOLL_CTL_ADD, w->tcp_listen_fd, &ev);
+        }
+        if (w->ws_listen_fd != ASH_INVALID_SOCK) {
+            ev.data.u64 = 4ULL;
+            (void)epoll_ctl(w->ep_fd, EPOLL_CTL_ADD, w->ws_listen_fd, &ev);
         }
 #endif
     }
@@ -1885,6 +1985,7 @@ void ash_server_destroy(ash_server_t *srv) {
         if (w->udp_fd != ASH_INVALID_SOCK)        ash_sock_close(w->udp_fd);
         if (w->probe_fd != ASH_INVALID_SOCK)      ash_sock_close(w->probe_fd);
         if (w->tcp_listen_fd != ASH_INVALID_SOCK) ash_sock_close(w->tcp_listen_fd);
+        if (w->ws_listen_fd != ASH_INVALID_SOCK)  ash_sock_close(w->ws_listen_fd);
 #ifdef __linux__
         if (w->ep_fd >= 0) close(w->ep_fd);
 #endif
@@ -1908,6 +2009,10 @@ uint16_t ash_server_probe_port(const ash_server_t *srv) {
 
 uint16_t ash_server_tcp_port(const ash_server_t *srv) {
     return (srv != NULL) ? srv->bound_tcp_port : 0u;
+}
+
+uint16_t ash_server_ws_port(const ash_server_t *srv) {
+    return (srv != NULL) ? srv->bound_ws_port : 0u;
 }
 
 uint16_t ash_server_metrics_port(const ash_server_t *srv) {

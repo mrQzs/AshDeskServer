@@ -116,6 +116,11 @@ bool ash_skey_verify(const uint8_t server_pub[ASH_ED25519_PUB_LEN],
                      const uint8_t *prefix, size_t prefix_len,
                      const uint8_t sig[ASH_ED25519_SIG_LEN]);
 
+/* SHA-1 (RFC 3174): ONLY for RFC 6455 Sec-WebSocket-Accept handshake digest;
+ * NEVER use for cryptographic signatures or authentication. */
+#define ASH_SHA1_BYTES        20u
+void ash_sha1(const void *data, size_t len, uint8_t out[ASH_SHA1_BYTES]);
+
 /* Loads 64-hex seed from path; if missing and create_if_missing, creates with mode 0600 / owner DACL. */
 bool ash_skey_load_or_create_file(const char *path,
                                   bool create_if_missing,
