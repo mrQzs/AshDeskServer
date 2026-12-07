@@ -567,3 +567,59 @@ TEST(WireCodec, V1WolCapabilityAndMessagesKeepRegUntouchedAndStayAntiAmplificati
     EXPECT_EQ(std::memcmp(parsed.wol_ip, ip, 4u), 0);
     EXPECT_EQ(parsed.wol_prefix, 24u);
 }
+
+TEST(Rdv1Codec, ServerKeyExtensionsAndBadKey) {
+    EXPECT_EQ((unsigned)ASH_RDV1_BAD_KEY, 0x25u);
+    EXPECT_EQ((unsigned)ASH_MAX_FRAME_PAYLOAD, 2048u);
+
+    uint8_t seed[ASH_ED25519_SEED_LEN], pub[ASH_ED25519_PUB_LEN], sec[ASH_ED25519_SEC_LEN];
+    ASSERT_TRUE(ash_skey_generate_seed(seed, pub));
+    ash_ed25519_keypair(seed, pub, sec);
+
+    char b64[ASH_SKEY_B64_MAX];
+    ash_skey_encode_pub(pub, b64);
+    EXPECT_EQ(std::strlen(b64), 43u);
+    uint8_t parsed_pub[ASH_ED25519_PUB_LEN];
+    ASSERT_TRUE(ash_skey_parse_pub(b64, parsed_pub));
+    EXPECT_EQ(std::memcmp(parsed_pub, pub, sizeof(pub)), 0);
+
+    const uint8_t nonce[ASH_SKEY_NONCE_LEN] = { 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u };
+    ash_rdv1_msg_t lk, dec;
+    std::memset(&lk, 0, sizeof(lk));
+    lk.type  = ASH_RDV1_LOOKUP;
+    lk.req   = 0x12345678u;
+    lk.ncand = 1u;
+    std::strcpy(lk.name, "987654321");
+    ASSERT_TRUE(ash_ep_parse("10.0.0.5:44101", 0u, &lk.cand[0]));
+
+    uint8_t wire[512];
+    size_t wn = ash_rdv1_build_signed_req(wire, sizeof(wire), &lk, pub, nonce);
+    ASSERT_GT(wn, ASH_SKEY_EXT_REQ_BYTES);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wn, &dec));
+    EXPECT_EQ(dec.has_skey_req, 1u);
+    EXPECT_EQ(std::memcmp(dec.skey_nonce, nonce, sizeof(nonce)), 0);
+
+    uint8_t tag[ASH_SKEY_TAG_LEN];
+    ash_skey_compute_tag(pub, wire, dec.skey_prefix_len, dec.skey_nonce, tag);
+    EXPECT_EQ(std::memcmp(tag, dec.skey_tag, sizeof(tag)), 0);
+
+    ash_rdv1_msg_t nf;
+    std::memset(&nf, 0, sizeof(nf));
+    nf.type = ASH_RDV1_NOTFOUND;
+    nf.req  = lk.req;
+    size_t nn = ash_rdv1_build_signed_rsp(wire, sizeof(wire), &nf, sec, nonce);
+    ASSERT_EQ(nn, 6u + ASH_SKEY_EXT_RSP_BYTES);
+    ASSERT_TRUE(ash_rdv1_parse(wire, nn, &dec));
+    EXPECT_EQ(dec.has_skey_rsp, 1u);
+    EXPECT_TRUE(ash_skey_verify(pub, nonce, wire, dec.skey_prefix_len, dec.skey_sig));
+
+    ash_rdv1_msg_t bk;
+    std::memset(&bk, 0, sizeof(bk));
+    bk.type = ASH_RDV1_BAD_KEY;
+    bk.req  = lk.req;
+    size_t bn = ash_rdv1_build(wire, sizeof(wire), &bk);
+    ASSERT_EQ(bn, 6u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, bn, &dec));
+    EXPECT_EQ(dec.type, (uint8_t)ASH_RDV1_BAD_KEY);
+    EXPECT_EQ(dec.req, lk.req);
+}

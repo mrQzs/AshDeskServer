@@ -231,6 +231,12 @@ ash_status_t ash_registry_on_reg_v1(ash_registry_t *reg,
     e->tier         = (uint8_t)ASH_TIER_FREE;
     e->pool_id      = 0u;
     e->license_kbps = 0u;
+    e->has_skey     = m->has_skey_req;
+    if (m->has_skey_req != 0u) {
+        memcpy(e->reg_nonce, m->skey_nonce, ASH_SKEY_NONCE_LEN);
+    } else {
+        memset(e->reg_nonce, 0, ASH_SKEY_NONCE_LEN);
+    }
     e->ncand        = m->ncand;
     for (uint8_t i = 0u; i < m->ncand; ++i) {
         e->cand[i] = m->cand[i];
@@ -270,6 +276,12 @@ static void number_set_online(ash_host_entry_t *e, const ash_rdv1_msg_t *m, cons
     e->tier         = (uint8_t)ASH_TIER_FREE;
     e->pool_id      = 0u;
     e->license_kbps = 0u;
+    e->has_skey     = m->has_skey_req;
+    if (m->has_skey_req != 0u) {
+        memcpy(e->reg_nonce, m->skey_nonce, ASH_SKEY_NONCE_LEN);
+    } else {
+        memset(e->reg_nonce, 0, ASH_SKEY_NONCE_LEN);
+    }
     e->ncand        = m->ncand;
     for (uint8_t i = 0u; i < m->ncand; ++i) {
         e->cand[i] = m->cand[i];
@@ -691,6 +703,12 @@ ash_wol_status_t ash_registry_handle_wol(ash_registry_t *reg,
             if (sub_ok && (out_peers != NULL)) {
                 out_peers[found].obs         = p->obs;
                 out_peers[found].tcp_conn_id = p->tcp_conn_id;
+                out_peers[found].has_skey    = p->has_skey;
+                if (p->has_skey != 0u) {
+                    memcpy(out_peers[found].reg_nonce, p->reg_nonce, ASH_SKEY_NONCE_LEN);
+                } else {
+                    memset(out_peers[found].reg_nonce, 0, ASH_SKEY_NONCE_LEN);
+                }
                 found++;
             } else if (sub_ok) {
                 found++;

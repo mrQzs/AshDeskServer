@@ -66,6 +66,11 @@ typedef struct {
     ash_ep_t            public_udp_ep;    /* Advertised public UDP endpoint for Relay */
     ash_ep_t            public_tcp_ep;    /* Advertised public TCP 443 endpoint for Relay */
     ash_ep_t            upstream_id_ep;   /* In ASH_MODE_RELAY: ID server UDP endpoint for heartbeats */
+
+    /* Server Key Pinning (A1-01) */
+    bool                has_server_key;
+    bool                require_server_key;
+    uint8_t             server_seed[32];
 } ash_server_cfg_t;
 
 typedef struct ash_server_s ash_server_t;
@@ -83,6 +88,7 @@ uint16_t ash_server_tcp_port(const ash_server_t *srv);
 uint16_t ash_server_metrics_port(const ash_server_t *srv);
 size_t   ash_server_allocated_bytes(const ash_server_t *srv);
 size_t   ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap);
+bool     ash_server_get_pubkey(const ash_server_t *srv, uint8_t out_pub[ASH_ED25519_PUB_LEN]);
 
 #ifdef __cplusplus
 }

@@ -1168,3 +1168,59 @@ TEST_F(ServerEnv, WolRelayVerifiesTargetSubnetSelectsSamePublicIpNeighborAndEnfo
     ash_sock_close(sock_a);
     ash_server_destroy(srv);
 }
+
+TEST_F(ServerEnv, ServerKeyPinningRejectsBadKeyAndSignsReplies) {
+    uint8_t seed[ASH_ED25519_SEED_LEN], pub[ASH_ED25519_PUB_LEN], sec[ASH_ED25519_SEC_LEN];
+    ASSERT_TRUE(ash_skey_generate_seed(seed, pub));
+    ash_ed25519_keypair(seed, pub, sec);
+
+    uint8_t bad_seed[ASH_ED25519_SEED_LEN], bad_pub[ASH_ED25519_PUB_LEN], bad_sec[ASH_ED25519_SEC_LEN];
+    ASSERT_TRUE(ash_skey_generate_seed(bad_seed, bad_pub));
+    ash_ed25519_keypair(bad_seed, bad_pub, bad_sec);
+
+    ash_server_cfg_t cfg;
+    ash_server_cfg_defaults(&cfg);
+    cfg.bind_ip            = "127.0.0.1";
+    cfg.udp_port           = 0u;
+    cfg.has_server_key     = true;
+    cfg.require_server_key = true;
+    std::memcpy(cfg.server_seed, seed, sizeof(seed));
+
+    ash_server_t *srv = ash_server_create(&cfg);
+    ASSERT_NE(srv, nullptr);
+    ASSERT_TRUE(ash_server_start(srv));
+    const struct sockaddr_in sa = loopback_to(ash_server_udp_port(srv));
+    ash_sock_t c = open_blocking_udp(nullptr);
+    ASSERT_NE(c, ASH_INVALID_SOCK);
+
+    ash_rdv1_msg_t nt, got;
+    std::memset(&nt, 0, sizeof(nt));
+    nt.type = ASH_RDV1_NAT_TEST;
+    nt.req  = 77u;
+
+    uint8_t buf[512], rx[512];
+    const uint8_t nonce[ASH_SKEY_NONCE_LEN] = { 1u, 3u, 5u, 7u, 9u, 11u, 13u, 15u };
+    size_t n = ash_rdv1_build_signed_req(buf, sizeof(buf), &nt, bad_pub, nonce);
+    ASSERT_GT(n, 0u);
+    ASSERT_EQ((int)sendto(c, (const char *)buf, (ash_io_len_t)n, 0,
+                          (const struct sockaddr *)&sa, sizeof(sa)), (int)n);
+    int r = (int)recvfrom(c, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr);
+    ASSERT_EQ(r, 6);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    EXPECT_EQ(got.type, (uint8_t)ASH_RDV1_BAD_KEY);
+    EXPECT_EQ(got.req, 77u);
+
+    n = ash_rdv1_build_signed_req(buf, sizeof(buf), &nt, pub, nonce);
+    ASSERT_GT(n, 0u);
+    ASSERT_EQ((int)sendto(c, (const char *)buf, (ash_io_len_t)n, 0,
+                          (const struct sockaddr *)&sa, sizeof(sa)), (int)n);
+    r = (int)recvfrom(c, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr);
+    ASSERT_GT(r, 0);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    EXPECT_EQ(got.type, (uint8_t)ASH_RDV1_NAT_OK);
+    EXPECT_EQ(got.has_skey_rsp, 1u);
+    EXPECT_TRUE(ash_skey_verify(pub, nonce, rx, got.skey_prefix_len, got.skey_sig));
+
+    ash_sock_close(c);
+    ash_server_destroy(srv);
+}

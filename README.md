@@ -82,7 +82,14 @@ bash tools/verify_all.sh
   --free-bw-kbps 2000 \
   --free-pool-kbps 50000 \
   --metrics-port 44280 \
-  --keystore ./devices_pin.db
+  --keystore ./devices_pin.db \
+  --server-key-file ./server.key \
+  --require-key
+```
+`--server-key-file` 若文件不存在会自动生成 Ed25519 私钥种子（`0600` 权限）并打印 43 位 Base64 公钥；也可事先生成并分发公钥：
+```bash
+./ash_ctl gen-server-key --out /var/lib/ashdesk-server/server.key
+./ash_ctl show-server-key --file /var/lib/ashdesk-server/server.key
 ```
 现有 `AshDesk` 被控端与主控端可直接连接：
 ```bash

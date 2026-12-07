@@ -82,40 +82,43 @@ static size_t get_ep_v2(const uint8_t *src, size_t rem, ash_ep_t *ep, bool allow
  * F1_NONCE: the 8-byte ownership nonce as a body field. F1_OWN: may end with the ownership proof extension (REG only).
  * F1_NOEXT: fixed-layout WoL messages that never carry the 0xE1 trailing extension. */
 enum {
-    F1_REQ   = 1,
-    F1_ST    = 2,
-    F1_NAME  = 4,
-    F1_CAND  = 8,
-    F1_HF    = 16,
-    F1_NONCE = 32,
-    F1_OWN   = 64,
-    F1_WREG  = 128,
-    F1_WREQ  = 256,
-    F1_WACK  = 512,
-    F1_WPUSH = 1024,
-    F1_NOEXT = 2048
+    F1_REQ      = 1,
+    F1_ST       = 2,
+    F1_NAME     = 4,
+    F1_CAND     = 8,
+    F1_HF       = 16,
+    F1_NONCE    = 32,
+    F1_OWN      = 64,
+    F1_WREG     = 128,
+    F1_WREQ     = 256,
+    F1_WACK     = 512,
+    F1_WPUSH    = 1024,
+    F1_NOEXT    = 2048,
+    F1_SKEY_REQ = 4096,
+    F1_SKEY_RSP = 8192
 };
 
 static int rdv1_fields(uint8_t t) {
     switch (t) {
-    case ASH_RDV1_REG:         return F1_NAME | F1_CAND | F1_OWN;
-    case ASH_RDV1_REG_CHAL:    return F1_NONCE;
-    case ASH_RDV1_REG_TAKEN:   return F1_NAME;
-    case ASH_RDV1_REG_OK:      return F1_CAND;
-    case ASH_RDV1_LOOKUP:      return F1_REQ | F1_NAME | F1_CAND;
-    case ASH_RDV1_CONN:        return F1_REQ | F1_ST | F1_CAND;
-    case ASH_RDV1_INCOMING:    return F1_ST | F1_CAND;
-    case ASH_RDV1_NOTFOUND:    return F1_REQ;
-    case ASH_RDV1_NAT_TEST:    return F1_REQ | F1_ST;
-    case ASH_RDV1_NAT_OK:      return F1_REQ | F1_CAND;
-    case ASH_RDV1_NAT_PEER:    return F1_ST | F1_CAND;
-    case ASH_RDV1_PRESENCE:    return F1_REQ | F1_NAME;
-    case ASH_RDV1_PRESENCE_OK: return F1_REQ | F1_HF;
-    case ASH_RDV1_WOL_REG:     return F1_REQ | F1_NAME | F1_WREG | F1_NOEXT;
-    case ASH_RDV1_WOL_REG_OK:  return F1_REQ | F1_NOEXT;
-    case ASH_RDV1_WOL_REQ:     return F1_REQ | F1_NAME | F1_WREQ | F1_NOEXT;
-    case ASH_RDV1_WOL_ACK:     return F1_REQ | F1_WACK | F1_NOEXT;
-    case ASH_RDV1_WOL_PUSH:    return F1_REQ | F1_WPUSH | F1_NOEXT;
+    case ASH_RDV1_REG:         return F1_NAME | F1_CAND | F1_OWN | F1_SKEY_REQ;
+    case ASH_RDV1_REG_CHAL:    return F1_NONCE | F1_SKEY_RSP;
+    case ASH_RDV1_REG_TAKEN:   return F1_NAME | F1_SKEY_RSP;
+    case ASH_RDV1_REG_OK:      return F1_CAND | F1_SKEY_RSP;
+    case ASH_RDV1_LOOKUP:      return F1_REQ | F1_NAME | F1_CAND | F1_SKEY_REQ;
+    case ASH_RDV1_CONN:        return F1_REQ | F1_ST | F1_CAND | F1_SKEY_RSP;
+    case ASH_RDV1_INCOMING:    return F1_ST | F1_CAND | F1_SKEY_RSP;
+    case ASH_RDV1_NOTFOUND:    return F1_REQ | F1_SKEY_RSP;
+    case ASH_RDV1_NAT_TEST:    return F1_REQ | F1_ST | F1_SKEY_REQ;
+    case ASH_RDV1_NAT_OK:      return F1_REQ | F1_CAND | F1_SKEY_RSP;
+    case ASH_RDV1_NAT_PEER:    return F1_ST | F1_CAND | F1_SKEY_RSP;
+    case ASH_RDV1_PRESENCE:    return F1_REQ | F1_NAME | F1_SKEY_REQ;
+    case ASH_RDV1_PRESENCE_OK: return F1_REQ | F1_HF | F1_SKEY_RSP;
+    case ASH_RDV1_WOL_REG:     return F1_REQ | F1_NAME | F1_WREG | F1_NOEXT | F1_SKEY_REQ;
+    case ASH_RDV1_WOL_REG_OK:  return F1_REQ | F1_NOEXT | F1_SKEY_RSP;
+    case ASH_RDV1_WOL_REQ:     return F1_REQ | F1_NAME | F1_WREQ | F1_NOEXT | F1_SKEY_REQ;
+    case ASH_RDV1_WOL_ACK:     return F1_REQ | F1_WACK | F1_NOEXT | F1_SKEY_RSP;
+    case ASH_RDV1_WOL_PUSH:    return F1_REQ | F1_WPUSH | F1_NOEXT | F1_SKEY_RSP;
+    case ASH_RDV1_BAD_KEY:     return F1_REQ | F1_NOEXT;
     default:                   return 0;
     }
 }
@@ -124,11 +127,12 @@ size_t ash_rdv1_build(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m) {
     if ((out == NULL) || (m == NULL)) return 0u;
     int f = rdv1_fields(m->type);
     if (f == 0) return 0u;
+    if ((m->has_skey_req != 0u) && (m->has_skey_rsp != 0u)) return 0u;
     size_t nl = strlen(m->name);
     if (((f & F1_NAME) != 0) && ((nl == 0u) || (nl > ASH_MAX_NAME_LEN))) return 0u;
     if (m->ncand > ASH_MAX_CANDS) return 0u;
 
-    uint8_t b[2u + 4u + 8u + 1u + ASH_MAX_NAME_LEN + 1u + (ASH_MAX_CANDS * 19u) + 6u + ASH_OWN_NONCE_LEN + ASH_OWN_EXT_BYTES];
+    uint8_t b[512];
     size_t n = 0u;
     b[n++] = ASH_SIG_MAGIC;
     b[n++] = m->type;
@@ -200,9 +204,56 @@ size_t ash_rdv1_build(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m) {
         memcpy(b + n + 1u + ASH_ED25519_PUB_LEN + ASH_OWN_NONCE_LEN, m->own_sig, ASH_ED25519_SIG_LEN);
         n += ASH_OWN_EXT_BYTES;
     }
+    if (((f & F1_SKEY_REQ) != 0) && (m->has_skey_req != 0u)) {
+        b[n] = ASH_SKEY_REQ_EXT;
+        memcpy(b + n + 1u, m->skey_nonce, ASH_SKEY_NONCE_LEN);
+        memcpy(b + n + 1u + ASH_SKEY_NONCE_LEN, m->skey_tag, ASH_SKEY_TAG_LEN);
+        n += ASH_SKEY_EXT_REQ_BYTES;
+    } else if (((f & F1_SKEY_RSP) != 0) && (m->has_skey_rsp != 0u)) {
+        b[n] = ASH_SKEY_RSP_EXT;
+        memcpy(b + n + 1u, m->skey_nonce, ASH_SKEY_NONCE_LEN);
+        memcpy(b + n + 1u + ASH_SKEY_NONCE_LEN, m->skey_sig, ASH_ED25519_SIG_LEN);
+        n += ASH_SKEY_EXT_RSP_BYTES;
+    }
     if (n > cap) return 0u;
     memcpy(out, b, n);
     return n;
+}
+
+size_t ash_rdv1_build_signed_req(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m,
+                                 const uint8_t server_pub[ASH_ED25519_PUB_LEN],
+                                 const uint8_t nonce[ASH_SKEY_NONCE_LEN]) {
+    if ((out == NULL) || (m == NULL) || (server_pub == NULL) || (nonce == NULL)) return 0u;
+    int f = rdv1_fields(m->type);
+    if ((f & F1_SKEY_REQ) == 0) return 0u;
+    ash_rdv1_msg_t tmp = *m;
+    tmp.has_skey_req = 0u;
+    tmp.has_skey_rsp = 0u;
+    size_t prefix_len = ash_rdv1_build(out, cap, &tmp);
+    if ((prefix_len == 0u) || ((prefix_len + ASH_SKEY_EXT_REQ_BYTES) > cap)) return 0u;
+    out[prefix_len] = ASH_SKEY_REQ_EXT;
+    memcpy(out + prefix_len + 1u, nonce, ASH_SKEY_NONCE_LEN);
+    ash_skey_compute_tag(server_pub, out, prefix_len, nonce,
+                         out + prefix_len + 1u + ASH_SKEY_NONCE_LEN);
+    return prefix_len + ASH_SKEY_EXT_REQ_BYTES;
+}
+
+size_t ash_rdv1_build_signed_rsp(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m,
+                                 const uint8_t server_sec[ASH_ED25519_SEC_LEN],
+                                 const uint8_t nonce[ASH_SKEY_NONCE_LEN]) {
+    if ((out == NULL) || (m == NULL) || (server_sec == NULL) || (nonce == NULL)) return 0u;
+    int f = rdv1_fields(m->type);
+    if ((f & F1_SKEY_RSP) == 0) return 0u;
+    ash_rdv1_msg_t tmp = *m;
+    tmp.has_skey_req = 0u;
+    tmp.has_skey_rsp = 0u;
+    size_t prefix_len = ash_rdv1_build(out, cap, &tmp);
+    if ((prefix_len == 0u) || ((prefix_len + ASH_SKEY_EXT_RSP_BYTES) > cap)) return 0u;
+    out[prefix_len] = ASH_SKEY_RSP_EXT;
+    memcpy(out + prefix_len + 1u, nonce, ASH_SKEY_NONCE_LEN);
+    ash_skey_sign(server_sec, nonce, out, prefix_len,
+                  out + prefix_len + 1u + ASH_SKEY_NONCE_LEN);
+    return prefix_len + ASH_SKEY_EXT_RSP_BYTES;
 }
 
 uint32_t ash_rdv1_number_value(const char *name) {
@@ -337,12 +388,25 @@ bool ash_rdv1_parse(const uint8_t *buf, size_t len, ash_rdv1_msg_t *out) {
         memcpy(out->own_nonce, buf + o, ASH_OWN_NONCE_LEN);
         o += ASH_OWN_NONCE_LEN;
     }
-    if (((f & F1_OWN) != 0) && ((o + ASH_OWN_EXT_BYTES) == len) && (buf[o] == ASH_OWN_EXT)) {
+    if (((f & F1_OWN) != 0) && ((o + ASH_OWN_EXT_BYTES) <= len) && (buf[o] == ASH_OWN_EXT)) {
         out->has_own = 1u;
         memcpy(out->own_pub, buf + o + 1u, ASH_ED25519_PUB_LEN);
         memcpy(out->own_nonce, buf + o + 1u + ASH_ED25519_PUB_LEN, ASH_OWN_NONCE_LEN);
         memcpy(out->own_sig, buf + o + 1u + ASH_ED25519_PUB_LEN + ASH_OWN_NONCE_LEN, ASH_ED25519_SIG_LEN);
         o += ASH_OWN_EXT_BYTES;
+    }
+    if (((f & F1_SKEY_REQ) != 0) && ((o + ASH_SKEY_EXT_REQ_BYTES) == len) && (buf[o] == ASH_SKEY_REQ_EXT)) {
+        out->has_skey_req    = 1u;
+        out->skey_prefix_len = o;
+        memcpy(out->skey_nonce, buf + o + 1u, ASH_SKEY_NONCE_LEN);
+        memcpy(out->skey_tag, buf + o + 1u + ASH_SKEY_NONCE_LEN, ASH_SKEY_TAG_LEN);
+        o += ASH_SKEY_EXT_REQ_BYTES;
+    } else if (((f & F1_SKEY_RSP) != 0) && ((o + ASH_SKEY_EXT_RSP_BYTES) == len) && (buf[o] == ASH_SKEY_RSP_EXT)) {
+        out->has_skey_rsp    = 1u;
+        out->skey_prefix_len = o;
+        memcpy(out->skey_nonce, buf + o + 1u, ASH_SKEY_NONCE_LEN);
+        memcpy(out->skey_sig, buf + o + 1u + ASH_SKEY_NONCE_LEN, ASH_ED25519_SIG_LEN);
+        o += ASH_SKEY_EXT_RSP_BYTES;
     }
     return o == len;   /* Unrecognized trailing bytes: reject the whole datagram */
 }

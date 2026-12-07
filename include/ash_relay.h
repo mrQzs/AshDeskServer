@@ -42,6 +42,10 @@ typedef struct {
     ash_tb_t tb;
     uint64_t fwd_pkts;
     uint64_t fwd_bytes;
+    uint8_t  h_has_skey;
+    uint8_t  c_has_skey;
+    uint8_t  h_skey_nonce[ASH_SKEY_NONCE_LEN];
+    uint8_t  c_skey_nonce[ASH_SKEY_NONCE_LEN];
     char     host_name[ASH_MAX_NAME_LEN + 1u];
 } ash_relay_sess_t;
 
@@ -127,6 +131,23 @@ bool ash_relay_nat_peer(ash_relay_table_t *rt,
                         ash_ep_t *tester_main,
                         ash_ep_t *peer_ep,
                         uint64_t *peer_tcp_conn);
+
+void ash_relay_set_skey_nonces(ash_relay_table_t *rt,
+                               uint32_t sess,
+                               bool host_has_skey,
+                               const uint8_t host_nonce[ASH_SKEY_NONCE_LEN],
+                               bool cli_has_skey,
+                               const uint8_t cli_nonce[ASH_SKEY_NONCE_LEN]);
+
+bool ash_relay_nat_peer_ex(ash_relay_table_t *rt,
+                           uint32_t sess,
+                           uint32_t tok,
+                           uint64_t now_us,
+                           ash_ep_t *tester_main,
+                           ash_ep_t *peer_ep,
+                           uint64_t *peer_tcp_conn,
+                           bool *peer_has_skey,
+                           uint8_t peer_skey_nonce[ASH_SKEY_NONCE_LEN]);
 
 /* Fast-path zero-decryption packet relay (mutates pkt[5..8] to zero token before egress) */
 ash_relay_route_t ash_relay_on_packet(ash_relay_table_t *rt,

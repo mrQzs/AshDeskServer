@@ -90,6 +90,9 @@ static void print_usage(void) {
         "  --public-udp <IP:Port>       中继节点对外宣告的公网 UDP 地址\n"
         "  --public-tcp <IP:Port>       中继节点对外宣告的公网 TCP 443 地址\n"
         "  --id-server <IP:Port>        独立 Relay 节点上报心跳的信令服务器地址\n"
+        "  --server-key <64位HEX>       服务器身份 Ed25519 私钥种子（32 字节 HEX）\n"
+        "  --server-key-file <文件>     服务器身份私钥文件（不存在时自动生成 0600 文件）\n"
+        "  --require-key                拒绝未携带或密钥不匹配的 0xE3 客户端（须配公钥）\n"
         "  --stats-interval <秒>        控制台统计输出周期（默认 10，0=关闭）\n",
         (unsigned)ASH_DEFAULT_UDP_PORT
     );
@@ -103,6 +106,10 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
 
         if (strcmp(a, "--strict-v2") == 0) {
             cfg->allow_v1_unauth = false;
+            continue;
+        }
+        if (strcmp(a, "--require-key") == 0) {
+            cfg->require_server_key = true;
             continue;
         }
         if ((strcmp(a, "--help") == 0) || (strcmp(a, "-h") == 0)) {
@@ -181,11 +188,28 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
         } else if (strcmp(a, "--id-server") == 0) {
             if (!ash_ep_parse(v, ASH_DEFAULT_UDP_PORT, &cfg->upstream_id_ep)) return false;
             cfg->upstream_id_ep.proto = 17u;
+        } else if (strcmp(a, "--server-key") == 0) {
+            if (!ash_hex_decode(v, cfg->server_seed, 32u)) return false;
+            cfg->has_server_key = true;
+        } else if (strcmp(a, "--server-key-file") == 0) {
+            uint8_t pub[ASH_ED25519_PUB_LEN];
+            bool created = false;
+            if (!ash_skey_load_or_create_file(v, true, cfg->server_seed, pub, &created)) return false;
+            cfg->has_server_key = true;
+            if (created) {
+                char b64[ASH_SKEY_B64_MAX];
+                ash_skey_encode_pub(pub, b64);
+                printf("已生成服务器密钥文件 %s，公钥=%s\n", v, b64);
+            }
         } else if (strcmp(a, "--stats-interval") == 0) {
             if (!parse_u32_strict(v, out_stats_sec)) return false;
         } else {
             return false;
         }
+    }
+    if (cfg->require_server_key && !cfg->has_server_key) {
+        fprintf(stderr, "错误: --require-key 必须配合 --server-key 或 --server-key-file 使用\n");
+        return false;
     }
     return true;
 }
@@ -209,6 +233,9 @@ int main(int argc, char **argv) {
     }
 
     ash_server_t *srv = ash_server_create(&cfg);
+    ash_secure_zero(cfg.server_seed, sizeof(cfg.server_seed));
+    ash_secure_zero(cfg.cluster_secret, sizeof(cfg.cluster_secret));
+    ash_secure_zero(cfg.license_secret, sizeof(cfg.license_secret));
     if ((srv == NULL) || !ash_server_start(srv)) {
         fprintf(stderr, "AshDeskServer 启动失败（请检查端口 %u / TCP %u 是否被占用或权限不足）\n",
                 (unsigned)cfg.udp_port, (unsigned)cfg.tcp_port);
@@ -227,6 +254,14 @@ int main(int argc, char **argv) {
            (unsigned)ash_server_tcp_port(srv),
            (unsigned)ash_server_metrics_port(srv),
            (double)ash_server_allocated_bytes(srv) / (1024.0 * 1024.0));
+    {
+        uint8_t spub[ASH_ED25519_PUB_LEN];
+        if (ash_server_get_pubkey(srv, spub)) {
+            char b64[ASH_SKEY_B64_MAX];
+            ash_skey_encode_pub(spub, b64);
+            printf("服务器公钥=%s（--require-key=%d）\n", b64, cfg.require_server_key ? 1 : 0);
+        }
+    }
 
     uint64_t last_print_us = ash_now_us();
     while (ash_atomic_load(&g_stop_flag) == 0ULL) {

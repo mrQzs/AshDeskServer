@@ -77,6 +77,52 @@ bool ash_ed25519_verify(const uint8_t pub[ASH_ED25519_PUB_LEN],
                         const uint8_t *msg, size_t msg_len,
                         const uint8_t sig[ASH_ED25519_SIG_LEN]);
 
+/* Base64 & Server Key Pinning (A1-01) */
+#define ASH_SKEY_NONCE_LEN 8u
+#define ASH_SKEY_TAG_LEN   16u
+#define ASH_SKEY_B64_MAX   45u  /* 43 unpadded chars or 44 padded + NUL */
+
+/* Standard Base64 encoding; returns character count (excluding NUL) or 0 on overflow. */
+size_t ash_base64_encode(const uint8_t *in, size_t in_len, bool with_pad,
+                         char *out, size_t cap);
+
+/* Decodes standard (+/) or URL-safe (-_) Base64 with optional '=' padding into exact out_len bytes. */
+bool ash_base64_decode_exact(const char *str, uint8_t *out, size_t expected_len);
+
+/* Encodes 32-byte Ed25519 public key as 43 unpadded Base64 chars (+ NUL). */
+void ash_skey_encode_pub(const uint8_t pub[ASH_ED25519_PUB_LEN], char out_b64[ASH_SKEY_B64_MAX]);
+
+/* Parses 43-char (or 44-char with '=') Base64 public key into 32 bytes. */
+bool ash_skey_parse_pub(const char *b64, uint8_t out_pub[ASH_ED25519_PUB_LEN]);
+
+/* Generates random 32-byte seed (up to 256 tries so unpadded pub Base64 uses only [A-Za-z0-9]). */
+bool ash_skey_generate_seed(uint8_t out_seed[ASH_ED25519_SEED_LEN],
+                            uint8_t out_pub[ASH_ED25519_PUB_LEN]);
+
+/* HMAC-SHA256(SHA256("AshDesk server access v1" || server_pub), prefix || nonce)[0..15]. */
+void ash_skey_compute_tag(const uint8_t server_pub[ASH_ED25519_PUB_LEN],
+                          const uint8_t *prefix, size_t prefix_len,
+                          const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                          uint8_t out_tag[ASH_SKEY_TAG_LEN]);
+
+/* Ed25519_Sign(server_sec, "AshDesk server sig v1" || nonce || prefix). */
+void ash_skey_sign(const uint8_t server_sec[ASH_ED25519_SEC_LEN],
+                   const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                   const uint8_t *prefix, size_t prefix_len,
+                   uint8_t out_sig[ASH_ED25519_SIG_LEN]);
+
+bool ash_skey_verify(const uint8_t server_pub[ASH_ED25519_PUB_LEN],
+                     const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                     const uint8_t *prefix, size_t prefix_len,
+                     const uint8_t sig[ASH_ED25519_SIG_LEN]);
+
+/* Loads 64-hex seed from path; if missing and create_if_missing, creates with mode 0600 / owner DACL. */
+bool ash_skey_load_or_create_file(const char *path,
+                                  bool create_if_missing,
+                                  uint8_t out_seed[ASH_ED25519_SEED_LEN],
+                                  uint8_t out_pub[ASH_ED25519_PUB_LEN],
+                                  bool *out_created);
+
 #ifdef __cplusplus
 }
 #endif

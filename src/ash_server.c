@@ -72,6 +72,9 @@ struct ash_server_s {
     bool              has_cookies;
     bool              has_registry;
     bool              has_relay;
+    bool              has_server_key;
+    uint8_t           server_pub[ASH_ED25519_PUB_LEN];
+    uint8_t           server_sec[ASH_ED25519_SEC_LEN];
     ash_registry_t    registry;
     ash_relay_table_t relay;
     ash_ip_guard_t    guard;
@@ -375,6 +378,73 @@ static void send_reply(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t *txq,
     }
 }
 
+static size_t build_v1_msg_for_peer(const ash_server_t *srv,
+                                    uint8_t *out, size_t cap,
+                                    const ash_rdv1_msg_t *msg,
+                                    bool sign_skey,
+                                    const uint8_t skey_nonce[ASH_SKEY_NONCE_LEN]) {
+    if (sign_skey && srv->has_server_key) {
+        return ash_rdv1_build_signed_rsp(out, cap, msg, srv->server_sec, skey_nonce);
+    }
+    return ash_rdv1_build(out, cap, msg);
+}
+
+static void send_v1_msg(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t *txq,
+                        uint64_t tcp_conn_id, const ash_ep_t *udp_dst,
+                        const ash_rdv1_msg_t *msg,
+                        bool sign_skey,
+                        const uint8_t skey_nonce[ASH_SKEY_NONCE_LEN]) {
+    uint8_t rsp[512];
+    size_t rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), msg, sign_skey, skey_nonce);
+    send_reply(srv, udp_fd, txq, tcp_conn_id, udp_dst, rsp, rl);
+}
+
+static bool rdv1_is_client_request(uint8_t t) {
+    return (t == (uint8_t)ASH_RDV1_REG) ||
+           (t == (uint8_t)ASH_RDV1_LOOKUP) ||
+           (t == (uint8_t)ASH_RDV1_NAT_TEST) ||
+           (t == (uint8_t)ASH_RDV1_PRESENCE) ||
+           (t == (uint8_t)ASH_RDV1_WOL_REG) ||
+           (t == (uint8_t)ASH_RDV1_WOL_REQ);
+}
+
+static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t *txq,
+                            uint64_t tcp_conn_id, const ash_ep_t *from,
+                            const uint8_t *pkt, const ash_rdv1_msg_t *m1) {
+    if (!rdv1_is_client_request(m1->type)) return true;
+    if (m1->has_skey_req != 0u) {
+        bool ok = false;
+        if (srv->has_server_key) {
+            uint8_t expected[ASH_SKEY_TAG_LEN];
+            ash_skey_compute_tag(srv->server_pub, pkt, m1->skey_prefix_len, m1->skey_nonce, expected);
+            ok = ash_ct_equal(expected, m1->skey_tag, ASH_SKEY_TAG_LEN);
+            ash_secure_zero(expected, sizeof(expected));
+        }
+        if (!ok) {
+            ash_rdv1_msg_t bk;
+            memset(&bk, 0, sizeof(bk));
+            bk.type = (uint8_t)ASH_RDV1_BAD_KEY;
+            bk.req  = m1->req;
+            uint8_t rsp[16];
+            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &bk);
+            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+            return false;
+        }
+        return true;
+    }
+    if (srv->has_server_key && srv->cfg.require_server_key) {
+        ash_rdv1_msg_t bk;
+        memset(&bk, 0, sizeof(bk));
+        bk.type = (uint8_t)ASH_RDV1_BAD_KEY;
+        bk.req  = m1->req;
+        uint8_t rsp[16];
+        size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &bk);
+        send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+        return false;
+    }
+    return true;
+}
+
 static bool need_udp_cookie(ash_server_t *srv, uint64_t now_us) {
     if (srv->cfg.cookie_policy == ASH_COOKIE_OFF) return false;
     if (srv->cfg.cookie_policy == ASH_COOKIE_ALWAYS) return true;
@@ -452,6 +522,27 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         return;
     }
 
+    /* NAT_TEST is also handled on Relay-only (--mode relay) nodes so clients can verify Relay keys */
+    if (mtype == (uint8_t)ASH_RDV1_NAT_TEST) {
+        ash_rdv1_msg_t m1;
+        if (!ash_rdv1_parse(pkt, len, &m1)) {
+            ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            return;
+        }
+        if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1)) {
+            return;
+        }
+        /* Main-port half of the test; NAT_PEER is only sent for the probe-port half */
+        ash_rdv1_msg_t ok;
+        memset(&ok, 0, sizeof(ok));
+        ok.type    = (uint8_t)ASH_RDV1_NAT_OK;
+        ok.req     = m1.req;
+        ok.ncand   = 1u;
+        ok.cand[0] = *from;
+        send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &ok, m1.has_skey_req != 0u, m1.skey_nonce);
+        return;
+    }
+
     /* All other signaling messages require ID / Rendezvous service */
     if (!srv->has_registry) return;
 
@@ -466,24 +557,15 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         return;
     }
 
-    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 0x20..0x24) */
+    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 0x20..0x24 + BAD_KEY 0x25) */
     if (((mtype >= (uint8_t)ASH_RDV1_REG) && (mtype <= (uint8_t)ASH_RDV1_REG_TAKEN)) ||
-        ((mtype >= (uint8_t)ASH_RDV1_WOL_REG) && (mtype <= (uint8_t)ASH_RDV1_WOL_PUSH))) {
+        ((mtype >= (uint8_t)ASH_RDV1_WOL_REG) && (mtype <= (uint8_t)ASH_RDV1_BAD_KEY))) {
         ash_rdv1_msg_t m1;
         if (!ash_rdv1_parse(pkt, len, &m1)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
             return;
         }
-        if (m1.type == (uint8_t)ASH_RDV1_NAT_TEST) {
-            /* Main-port half of the test; NAT_PEER is only sent for the probe-port half */
-            ash_rdv1_msg_t ok;
-            memset(&ok, 0, sizeof(ok));
-            ok.type    = (uint8_t)ASH_RDV1_NAT_OK;
-            ok.req     = m1.req;
-            ok.ncand   = 1u;
-            ok.cand[0] = *from;
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok);
-            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+        if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1)) {
             return;
         }
         if (m1.type == (uint8_t)ASH_RDV1_PRESENCE) {
@@ -498,8 +580,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             } else {
                 pr.type = (uint8_t)ASH_RDV1_NOTFOUND;
             }
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &pr);
-            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+            send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &pr, m1.has_skey_req != 0u, m1.skey_nonce);
             return;
         }
         if (m1.type == (uint8_t)ASH_RDV1_REG) {
@@ -525,8 +606,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                     return;
                 }
                 if (ans.type != 0u) {
-                    size_t al = ash_rdv1_build(rsp, sizeof(rsp), &ans);
-                    send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, al);
+                    send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &ans, m1.has_skey_req != 0u, m1.skey_nonce);
                     return;
                 }
             } else {
@@ -548,10 +628,11 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             if ((m1.host_flags & ASH_HF_WOL_OK) != 0u) {
                 ok1.host_flags = (uint8_t)ASH_SRVF_WOL;
             }
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok1);
-            if ((ok1.host_flags != 0u) && ((rl == 0u) || (rl > len))) {
+            const bool sign_ok = (m1.has_skey_req != 0u) && srv->has_server_key;
+            size_t rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &ok1, sign_ok, m1.skey_nonce);
+            if ((ok1.host_flags != 0u) && ((rl == 0u) || (!sign_ok && (rl > len)))) {
                 ok1.host_flags = 0u;
-                rl = ash_rdv1_build(rsp, sizeof(rsp), &ok1);
+                rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &ok1, sign_ok, m1.skey_nonce);
             }
             send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
             return;
@@ -565,8 +646,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             memset(&ok, 0, sizeof(ok));
             ok.type = (uint8_t)ASH_RDV1_WOL_REG_OK;
             ok.req  = m1.req;
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok);
-            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+            send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &ok, m1.has_skey_req != 0u, m1.skey_nonce);
             return;
         }
         if (m1.type == (uint8_t)ASH_RDV1_WOL_REQ) {
@@ -583,10 +663,9 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                 push.wol_prefix = m1.wol_prefix;
                 memcpy(push.wol_mac, m1.wol_mac, ASH_WOL_MAC_LEN);
                 memcpy(push.wol_ip, m1.wol_ip, ASH_WOL_IPV4_LEN);
-                uint8_t push_buf[64];
-                size_t pl = ash_rdv1_build(push_buf, sizeof(push_buf), &push);
                 for (uint8_t i = 0u; i < peer_cnt; ++i) {
-                    send_reply(srv, udp_fd, txq, peers[i].tcp_conn_id, &peers[i].obs, push_buf, pl);
+                    send_v1_msg(srv, udp_fd, txq, peers[i].tcp_conn_id, &peers[i].obs, &push,
+                                peers[i].has_skey != 0u, peers[i].reg_nonce);
                 }
             }
             ash_rdv1_msg_t ack;
@@ -595,11 +674,10 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ack.req         = m1.req;
             ack.wol_status  = (uint8_t)wst;
             ack.wol_relayed = peer_cnt;
-            size_t al = ash_rdv1_build(rsp, sizeof(rsp), &ack);
-            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, al);
+            send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &ack, m1.has_skey_req != 0u, m1.skey_nonce);
             return;
         }
-        /* A well-formed reply type (REG_OK, CONN, NAT_OK, ...) sent to the server: nothing to do, and not a strike */
+        /* A well-formed reply type (REG_OK, CONN, NAT_OK, BAD_KEY, ...) sent to the server: nothing to do, and not a strike */
         if (m1.type != (uint8_t)ASH_RDV1_LOOKUP) return;
 
         ash_host_entry_t host;
@@ -608,8 +686,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             memset(&nf, 0, sizeof(nf));
             nf.type = (uint8_t)ASH_RDV1_NOTFOUND;
             nf.req  = m1.req;
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &nf);
-            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+            send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &nf, m1.has_skey_req != 0u, m1.skey_nonce);
             return;
         }
 
@@ -629,6 +706,9 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                                           &sess, &tok_h, &tok_c)) {
                 return;
             }
+            ash_relay_set_skey_nonces(&srv->relay, sess,
+                                      host.has_skey != 0u, host.reg_nonce,
+                                      m1.has_skey_req != 0u, m1.skey_nonce);
         } else {
             uint32_t seq = (uint32_t)ash_atomic_inc(&srv->unauth_sig_cnt);
             sess = ash_make_sess_id(eff_tier, now_min, seq);
@@ -647,8 +727,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         for (uint8_t i = 0u; (i < host.ncand) && (cm.ncand < ASH_MAX_CANDS); ++i) {
             cm.cand[cm.ncand++] = host.cand[i];
         }
-        size_t clen = ash_rdv1_build(rsp, sizeof(rsp), &cm);
-        send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, clen);
+        send_v1_msg(srv, udp_fd, txq, tcp_conn_id, from, &cm, m1.has_skey_req != 0u, m1.skey_nonce);
 
         ash_rdv1_msg_t inm;
         memset(&inm, 0, sizeof(inm));
@@ -660,8 +739,8 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         for (uint8_t i = 0u; (i < m1.ncand) && (inm.ncand < ASH_MAX_CANDS); ++i) {
             inm.cand[inm.ncand++] = m1.cand[i];
         }
-        size_t ilen = ash_rdv1_build(rsp, sizeof(rsp), &inm);
-        send_reply(srv, udp_fd, txq, host.tcp_conn_id, &host.obs, rsp, ilen);
+        send_v1_msg(srv, udp_fd, txq, host.tcp_conn_id, &host.obs, &inm,
+                    host.has_skey != 0u, host.reg_nonce);
         return;
     }
 
@@ -934,8 +1013,8 @@ static void drain_udp_primary(ash_worker_t *w, ash_udp_txq_t *txq) {
 static void drain_udp_probe(ash_worker_t *w, ash_udp_txq_t *txq) {
     if (w->probe_fd == ASH_INVALID_SOCK) return;
     ash_server_t *srv = w->srv;
-    uint8_t buf[128];
-    uint8_t rsp[64];
+    uint8_t buf[512];
+    uint8_t rsp[512];
 
     for (unsigned i = 0u; i < 32u; ++i) {
         struct sockaddr_storage ss;
@@ -956,47 +1035,59 @@ static void drain_udp_probe(ash_worker_t *w, ash_udp_txq_t *txq) {
             }
             size_t rl = ash_build_nat_probe_rsp(rsp, sizeof(rsp), nonce, &from);
             udp_txq_push(w->probe_fd, txq, &from, rsp, rl);
-        } else if (srv->has_registry && (buf[0] == ASH_SIG_MAGIC) && (buf[1] == (uint8_t)ASH_RDV1_REG)) {
-            /* Also support sending v1 REG to secondary port to inspect NAT mapping */
-            ash_registry_on_nat_probe(&srv->registry, &from, now_us);
-            ash_rdv1_msg_t ok1;
-            memset(&ok1, 0, sizeof(ok1));
-            ok1.type    = (uint8_t)ASH_RDV1_REG_OK;
-            ok1.ncand   = 1u;
-            ok1.cand[0] = from;
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok1);
-            udp_txq_push(w->probe_fd, txq, &from, rsp, rl);
-        } else if (srv->has_registry && ash_rdv1_parse(buf, (size_t)r, &m1) &&
-                   (m1.type == (uint8_t)ASH_RDV1_NAT_TEST)) {
-            ash_rdv1_msg_t ok;
-            memset(&ok, 0, sizeof(ok));
-            ok.type    = (uint8_t)ASH_RDV1_NAT_OK;
-            ok.req     = m1.req;
-            ok.ncand   = 1u;
-            ok.cand[0] = from;
-            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok);
-            udp_txq_push(w->probe_fd, txq, &from, rsp, rl);
+        } else if (ash_rdv1_parse(buf, (size_t)r, &m1)) {
+            if (srv->has_registry && (m1.type == (uint8_t)ASH_RDV1_REG)) {
+                if (!rdv1_check_skey(srv, w->probe_fd, txq, 0ULL, &from, buf, &m1)) {
+                    continue;
+                }
+                /* Also support sending v1 REG to secondary port to inspect NAT mapping */
+                ash_registry_on_nat_probe(&srv->registry, &from, now_us);
+                ash_rdv1_msg_t ok1;
+                memset(&ok1, 0, sizeof(ok1));
+                ok1.type    = (uint8_t)ASH_RDV1_REG_OK;
+                ok1.ncand   = 1u;
+                ok1.cand[0] = from;
+                send_v1_msg(srv, w->probe_fd, txq, 0ULL, &from, &ok1,
+                            m1.has_skey_req != 0u, m1.skey_nonce);
+            } else if (m1.type == (uint8_t)ASH_RDV1_NAT_TEST) {
+                if (!rdv1_check_skey(srv, w->probe_fd, txq, 0ULL, &from, buf, &m1)) {
+                    continue;
+                }
+                ash_rdv1_msg_t ok;
+                memset(&ok, 0, sizeof(ok));
+                ok.type    = (uint8_t)ASH_RDV1_NAT_OK;
+                ok.req     = m1.req;
+                ok.ncand   = 1u;
+                ok.cand[0] = from;
+                send_v1_msg(srv, w->probe_fd, txq, 0ULL, &from, &ok,
+                            m1.has_skey_req != 0u, m1.skey_nonce);
 
-            ash_ep_t tester_main, peer;
-            uint64_t peer_tcp = 0ULL;
-            if (srv->has_relay &&
-                ash_relay_nat_peer(&srv->relay, m1.sess, m1.tok, now_us, &tester_main, &peer, &peer_tcp)) {
-                ash_rdv1_msg_t pm;
-                memset(&pm, 0, sizeof(pm));
-                pm.type    = (uint8_t)ASH_RDV1_NAT_PEER;
-                pm.sess    = m1.sess;
-                pm.ncand   = 2u;
-                pm.cand[0] = tester_main;
-                pm.cand[1] = from;
-                size_t pl = ash_rdv1_build(rsp, sizeof(rsp), &pm);
-                /* Sent from the main port, not this socket's queue: a port-restricted NAT on the peer only lets in
-                 * the address its own packets went to */
-                struct sockaddr_in6 sa;
-                if (peer_tcp != 0ULL) {
-                    (void)tcp_send_framed(srv, peer_tcp, rsp, pl);
-                } else if ((pl != 0u) && (ash_ep_to_sockaddr6(&peer, &sa) != 0)) {
-                    (void)sendto(w->udp_fd, (const char *)rsp, (ash_io_len_t)pl, 0,
-                                 (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+                ash_ep_t tester_main, peer;
+                uint64_t peer_tcp = 0ULL;
+                bool peer_has_skey = false;
+                uint8_t peer_nonce[ASH_SKEY_NONCE_LEN];
+                memset(peer_nonce, 0, sizeof(peer_nonce));
+                if (srv->has_relay &&
+                    ash_relay_nat_peer_ex(&srv->relay, m1.sess, m1.tok, now_us, &tester_main, &peer,
+                                          &peer_tcp, &peer_has_skey, peer_nonce)) {
+                    ash_rdv1_msg_t pm;
+                    memset(&pm, 0, sizeof(pm));
+                    pm.type    = (uint8_t)ASH_RDV1_NAT_PEER;
+                    pm.sess    = m1.sess;
+                    pm.ncand   = 2u;
+                    pm.cand[0] = tester_main;
+                    pm.cand[1] = from;
+                    size_t pl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &pm,
+                                                      peer_has_skey, peer_nonce);
+                    /* Sent from the main port, not this socket's queue: a port-restricted NAT on the peer only lets in
+                     * the address its own packets went to */
+                    struct sockaddr_in6 sa;
+                    if (peer_tcp != 0ULL) {
+                        (void)tcp_send_framed(srv, peer_tcp, rsp, pl);
+                    } else if ((pl != 0u) && (ash_ep_to_sockaddr6(&peer, &sa) != 0)) {
+                        (void)sendto(w->udp_fd, (const char *)rsp, (ash_io_len_t)pl, 0,
+                                     (const struct sockaddr *)&sa, (socklen_t)sizeof(sa));
+                    }
                 }
             }
         }
@@ -1541,12 +1632,26 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
 #endif
     }
 
+    if (cfg->has_server_key) {
+        srv->has_server_key = true;
+        ash_ed25519_keypair(cfg->server_seed, srv->server_pub, srv->server_sec);
+    }
+
     bool secret_set = false;
     for (size_t i = 0u; i < 32u; ++i) {
         if (srv->cfg.cluster_secret[i] != 0u) secret_set = true;
     }
     if (!secret_set) {
-        (void)ash_csprng(srv->cfg.cluster_secret, 32u);
+        if (srv->has_server_key) {
+            static const char k_cl_dom[] = "AshDesk relay cluster v1";
+            ash_sha256_ctx sc;
+            ash_sha256_init(&sc);
+            ash_sha256_update(&sc, k_cl_dom, sizeof(k_cl_dom) - 1u);
+            ash_sha256_update(&sc, cfg->server_seed, 32u);
+            ash_sha256_final(&sc, srv->cfg.cluster_secret);
+        } else {
+            (void)ash_csprng(srv->cfg.cluster_secret, 32u);
+        }
     }
 
     bool lic_set = false;
@@ -1819,4 +1924,10 @@ size_t ash_server_allocated_bytes(const ash_server_t *srv) {
     }
     total += (size_t)ash_atomic_load(&srv->active_tcp_conns) * sizeof(ash_tcp_buf_t);
     return total;
+}
+
+bool ash_server_get_pubkey(const ash_server_t *srv, uint8_t out_pub[ASH_ED25519_PUB_LEN]) {
+    if ((srv == NULL) || !srv->has_server_key) return false;
+    if (out_pub != NULL) memcpy(out_pub, srv->server_pub, ASH_ED25519_PUB_LEN);
+    return true;
 }
