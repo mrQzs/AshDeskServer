@@ -1240,12 +1240,14 @@ static void handle_account_request(ash_http_account_t *srv,
                   (rec_b64 != NULL) && ash_http_base64_decode(rec_b64, rec_env, sizeof(rec_env), &rec_len) && (rec_len > 0u) &&
                   (ver_b64 != NULL) && ash_base64_decode_exact(ver_b64, new_ver, sizeof(new_ver));
 
-        if (ok && (old_k_b64 != NULL) && (hmac_b64 != NULL)) {
-            if (ash_base64_decode_exact(old_k_b64, old_key, sizeof(old_key)) &&
+        bool bad_proof_fmt = false;
+        if (ok && ((old_k_b64 != NULL) || (hmac_b64 != NULL))) {
+            if ((old_k_b64 != NULL) && (hmac_b64 != NULL) &&
+                ash_base64_decode_exact(old_k_b64, old_key, sizeof(old_key)) &&
                 ash_base64_decode_exact(hmac_b64, proof_hmac, sizeof(proof_hmac))) {
                 has_old_proof = true;
             } else {
-                ok = false;
+                bad_proof_fmt = true;
             }
         }
 
@@ -1284,7 +1286,10 @@ static void handle_account_request(ash_http_account_t *srv,
                                 ok = false;
                                 break;
                             }
-                            (void)jobj_get_u32(&sdoc, cur_it, "key_epoch", &ritems[idx].key_epoch);
+                            if (!jobj_get_u32(&sdoc, cur_it, "key_epoch", &ritems[idx].key_epoch)) {
+                                ok = false;
+                                break;
+                            }
                             (void)jobj_get_u64(&sdoc, cur_it, "base_version", &ritems[idx].base_version);
                             ritems[idx].deleted = jobj_get_bool(&sdoc, cur_it, "deleted", false);
                             ritems[idx].ct_len  = (uint16_t)rct_len;
@@ -1300,7 +1305,7 @@ static void handle_account_request(ash_http_account_t *srv,
 
         ash_acc_err_detail_t detail = { 0 };
         uint32_t out_epoch = 0u;
-        ash_acc_err_t err = ok
+        ash_acc_err_t err = (ok && !bad_proof_fmt)
             ? ash_account_put_secrets_envelope(srv->cfg.acc_svc, bearer, new_epoch, has_exp_epoch, exp_epoch,
                                                &kdf, pass_env, (uint16_t)pass_len, rec_env, (uint16_t)rec_len,
                                                new_ver, has_old_proof, old_key, proof_hmac,
@@ -1308,13 +1313,22 @@ static void handle_account_request(ash_http_account_t *srv,
             : ASH_ACC_ERR_INVALID_ARG;
 
         if (rct_bufs != NULL) {
-            for (size_t i = 0u; i < rcnt; ++i) free(rct_bufs[i]);
+            for (size_t i = 0u; i < rcnt; ++i) {
+                if (rct_bufs[i] != NULL) {
+                    ash_secure_zero(rct_bufs[i], ASH_SYNC_SEC_CT_MAX);
+                    free(rct_bufs[i]);
+                }
+            }
             free(rct_bufs);
         }
         free(ritems);
         ash_secure_zero(old_key, sizeof(old_key));
         ash_secure_zero(proof_hmac, sizeof(proof_hmac));
 
+        if (bad_proof_fmt) {
+            send_json_error(sock, 401, "Unauthorized", "proof_invalid", "Invalid secrets proof", NULL);
+            return;
+        }
         if (!ok) {
             send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
             return;
