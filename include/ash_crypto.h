@@ -51,6 +51,12 @@ void ash_hmac_sha256(const void *key, size_t key_len,
                      const void *data, size_t len,
                      uint8_t out[ASH_SHA256_BYTES]);
 
+/* PBKDF2-HMAC-SHA256 (RFC 8018). No-op if out == NULL, out_len == 0, or iterations == 0. */
+void ash_pbkdf2_hmac_sha256(const void *pw, size_t pw_len,
+                            const void *salt, size_t salt_len,
+                            uint32_t iterations,
+                            uint8_t *out, size_t out_len);
+
 /* SHA-512 (RFC 6234) */
 typedef struct {
     uint64_t state[8];
