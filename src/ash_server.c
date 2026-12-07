@@ -424,7 +424,7 @@ static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t 
             ash_rdv1_msg_t bk;
             memset(&bk, 0, sizeof(bk));
             bk.type = (uint8_t)ASH_RDV1_BAD_KEY;
-            bk.req  = m1->req;
+            bk.req  = (m1->req != 0u) ? m1->req : ash_get_be32(m1->skey_nonce);
             uint8_t rsp[16];
             size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &bk);
             send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);

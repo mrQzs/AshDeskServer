@@ -1221,6 +1221,23 @@ TEST_F(ServerEnv, ServerKeyPinningRejectsBadKeyAndSignsReplies) {
     EXPECT_EQ(got.has_skey_rsp, 1u);
     EXPECT_TRUE(ash_skey_verify(pub, nonce, rx, got.skey_prefix_len, got.skey_sig));
 
+    /* REG without F1_REQ using wrong key echoes nonce[0..3] in BAD_KEY.req */
+    ash_rdv1_msg_t reg;
+    std::memset(&reg, 0, sizeof(reg));
+    reg.type  = ASH_RDV1_REG;
+    reg.ncand = 1u;
+    std::strcpy(reg.name, "badkey-host");
+    ASSERT_TRUE(ash_ep_parse("127.0.0.1:44100", 0u, &reg.cand[0]));
+    n = ash_rdv1_build_signed_req(buf, sizeof(buf), &reg, bad_pub, nonce);
+    ASSERT_GT(n, 0u);
+    ASSERT_EQ((int)sendto(c, (const char *)buf, (ash_io_len_t)n, 0,
+                          (const struct sockaddr *)&sa, sizeof(sa)), (int)n);
+    r = (int)recvfrom(c, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr);
+    ASSERT_EQ(r, 6);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    EXPECT_EQ(got.type, (uint8_t)ASH_RDV1_BAD_KEY);
+    EXPECT_EQ(got.req, ash_get_be32(nonce));
+
     ash_sock_close(c);
     ash_server_destroy(srv);
 }

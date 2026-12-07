@@ -231,7 +231,7 @@ static int test_server_e2e(void) {
     CHECK(ash_rdv1_parse(rx, (size_t)r, &got));
     CHECK(got.type == (uint8_t)ASH_RDV1_BAD_KEY);
 
-    /* 3. Signed REG (non-number name) -> signed REG_OK, Lookup -> signed CONN + signed INCOMING */
+    /* 2b. REG (no F1_REQ field) with wrong server key echoes skey_nonce[0..3] in BAD_KEY.req */
     const uint8_t h_nonce[8] = { 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u };
     memset(&msg, 0, sizeof(msg));
     msg.type       = (uint8_t)ASH_RDV1_REG;
@@ -239,6 +239,16 @@ static int test_server_e2e(void) {
     msg.ncand      = 1u;
     CHECK(ash_ep_parse("127.0.0.1:44100", 0u, &msg.cand[0]));
     memcpy(msg.name, "pin-host", 9u);
+    n = ash_rdv1_build_signed_req(pkt, sizeof(pkt), &msg, wrong_pub, h_nonce);
+    CHECK(sendto(hs, (const char *)pkt, (ash_io_len_t)n, 0,
+                 (const struct sockaddr *)&sa, (socklen_t)sizeof(sa)) == (int)n);
+    r = (int)recvfrom(hs, (char *)rx, (ash_io_len_t)sizeof(rx), 0, NULL, NULL);
+    CHECK(r == 6);
+    CHECK(ash_rdv1_parse(rx, (size_t)r, &got));
+    CHECK(got.type == (uint8_t)ASH_RDV1_BAD_KEY);
+    CHECK(got.req == ash_get_be32(h_nonce));
+
+    /* 3. Signed REG (non-number name) -> signed REG_OK, Lookup -> signed CONN + signed INCOMING */
     n = ash_rdv1_build_signed_req(pkt, sizeof(pkt), &msg, srv_pub, h_nonce);
     CHECK(sendto(hs, (const char *)pkt, (ash_io_len_t)n, 0,
                  (const struct sockaddr *)&sa, (socklen_t)sizeof(sa)) == (int)n);
