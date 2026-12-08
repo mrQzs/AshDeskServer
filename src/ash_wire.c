@@ -1,5 +1,6 @@
 #include "ash_wire.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ---------------- Endpoint Wire Helpers ----------------
