@@ -55,9 +55,9 @@ static struct sockaddr_in loop_sa(uint16_t port) {
 }
 
 static int test_crypto_wire(void) {
-    CHECK((unsigned)ASH_RDV1_BAD_KEY == 0x25u);
-    CHECK((unsigned)ASH_RDV1_BAD_KEY == 37u);
-    CHECK((unsigned)ASH_MAX_FRAME_PAYLOAD == 2048u);
+    _Static_assert((unsigned)ASH_RDV1_BAD_KEY == 0x25u, "ASH_RDV1_BAD_KEY == 0x25u");
+    _Static_assert((unsigned)ASH_RDV1_BAD_KEY == 37u, "ASH_RDV1_BAD_KEY == 37u");
+    _Static_assert((unsigned)ASH_MAX_FRAME_PAYLOAD == 2048u, "ASH_MAX_FRAME_PAYLOAD == 2048u");
 
     uint8_t seed[32], pub[32], sec[64];
     CHECK(ash_skey_generate_seed(seed, pub));
