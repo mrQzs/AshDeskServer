@@ -1,7 +1,20 @@
 #include "ash_crypto.h"
 #include "ash_common.h"
 
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 bool ash_ct_equal(const void *a, const void *b, size_t len) {
     const volatile uint8_t *pa = (const volatile uint8_t *)a;
@@ -920,4 +933,385 @@ bool ash_ed25519_verify(const uint8_t pub[ASH_ED25519_PUB_LEN],
     uint8_t check_R[32];
     ge_pack(check_R, &acc);
     return ash_ct_equal(check_R, sig, 32u);
+}
+
+/* ---------------- Base64 & Server Key Pinning (A1-01) ---------------- */
+size_t ash_base64_encode(const uint8_t *in, size_t in_len, bool with_pad,
+                         char *out, size_t cap) {
+    static const char k_b64[65] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if ((out == NULL) || ((in == NULL) && (in_len > 0u))) return 0u;
+    size_t full_groups = in_len / 3u;
+    size_t rem = in_len % 3u;
+    size_t need = (full_groups * 4u) + (with_pad ? ((rem > 0u) ? 4u : 0u) : ((rem == 1u) ? 2u : ((rem == 2u) ? 3u : 0u)));
+    if ((need + 1u) > cap) return 0u;
+
+    size_t o = 0u;
+    for (size_t i = 0u; i < in_len; i += 3u) {
+        size_t chunk = in_len - i;
+        uint32_t v = ((uint32_t)in[i] << 16u);
+        if (chunk >= 2u) v |= ((uint32_t)in[i + 1u] << 8u);
+        if (chunk >= 3u) v |= (uint32_t)in[i + 2u];
+        out[o++] = k_b64[(v >> 18u) & 0x3Fu];
+        out[o++] = k_b64[(v >> 12u) & 0x3Fu];
+        if (chunk >= 2u) {
+            out[o++] = k_b64[(v >> 6u) & 0x3Fu];
+        } else if (with_pad) {
+            out[o++] = '=';
+        }
+        if (chunk >= 3u) {
+            out[o++] = k_b64[v & 0x3Fu];
+        } else if (with_pad) {
+            out[o++] = '=';
+        }
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static int b64_val(char c) {
+    uint8_t u = (uint8_t)c;
+    if ((u >= (uint8_t)'A') && (u <= (uint8_t)'Z')) return (int)(u - (uint8_t)'A');
+    if ((u >= (uint8_t)'a') && (u <= (uint8_t)'z')) return (int)(u - (uint8_t)'a') + 26;
+    if ((u >= (uint8_t)'0') && (u <= (uint8_t)'9')) return (int)(u - (uint8_t)'0') + 52;
+    if ((u == (uint8_t)'+') || (u == (uint8_t)'-')) return 62;
+    if ((u == (uint8_t)'/') || (u == (uint8_t)'_')) return 63;
+    return -1;
+}
+
+bool ash_base64_decode_exact(const char *str, uint8_t *out, size_t expected_len) {
+    if ((str == NULL) || ((out == NULL) && (expected_len > 0u))) return false;
+    size_t sl = strlen(str);
+    if (sl == 0u) return expected_len == 0u;
+
+    size_t pad = 0u;
+    if (str[sl - 1u] == '=') {
+        if ((sl % 4u) != 0u) return false;
+        pad = 1u;
+        if ((sl >= 2u) && (str[sl - 2u] == '=')) pad = 2u;
+    }
+    size_t eff = sl - pad;
+    if ((eff % 4u) == 1u) return false;
+    size_t dec_len = ((eff / 4u) * 3u);
+    if ((eff % 4u) == 2u) dec_len += 1u;
+    else if ((eff % 4u) == 3u) dec_len += 2u;
+    if (dec_len != expected_len) return false;
+
+    size_t o = 0u;
+    for (size_t i = 0u; i < eff; ) {
+        size_t rem = eff - i;
+        int v0 = b64_val(str[i]);
+        int v1 = b64_val(str[i + 1u]);
+        int v2 = (rem >= 3u) ? b64_val(str[i + 2u]) : 0;
+        int v3 = (rem >= 4u) ? b64_val(str[i + 3u]) : 0;
+        if ((v0 < 0) || (v1 < 0) || (v2 < 0) || (v3 < 0)) return false;
+
+        uint32_t w = ((uint32_t)v0 << 18u) | ((uint32_t)v1 << 12u) |
+                     ((uint32_t)v2 << 6u) | (uint32_t)v3;
+        out[o++] = (uint8_t)((w >> 16u) & 0xFFu);
+        if (rem >= 3u) out[o++] = (uint8_t)((w >> 8u) & 0xFFu);
+        if (rem >= 4u) out[o++] = (uint8_t)(w & 0xFFu);
+        i += (rem >= 4u) ? 4u : rem;
+    }
+    return o == expected_len;
+}
+
+void ash_skey_encode_pub(const uint8_t pub[ASH_ED25519_PUB_LEN], char out_b64[ASH_SKEY_B64_MAX]) {
+    if (out_b64 == NULL) return;
+    if (pub == NULL) {
+        out_b64[0] = '\0';
+        return;
+    }
+    (void)ash_base64_encode(pub, ASH_ED25519_PUB_LEN, false, out_b64, ASH_SKEY_B64_MAX);
+}
+
+bool ash_skey_parse_pub(const char *b64, uint8_t out_pub[ASH_ED25519_PUB_LEN]) {
+    if ((b64 == NULL) || (out_pub == NULL)) return false;
+    size_t n = strlen(b64);
+    if ((n != 43u) && (n != 44u)) return false;
+    if ((n == 44u) && (b64[43] != '=')) return false;
+    return ash_base64_decode_exact(b64, out_pub, ASH_ED25519_PUB_LEN);
+}
+
+static bool b64_is_alnum_only(const char *s) {
+    for (size_t i = 0u; s[i] != '\0'; ++i) {
+        uint8_t c = (uint8_t)s[i];
+        bool ok = ((c >= (uint8_t)'A') && (c <= (uint8_t)'Z')) ||
+                  ((c >= (uint8_t)'a') && (c <= (uint8_t)'z')) ||
+                  ((c >= (uint8_t)'0') && (c <= (uint8_t)'9'));
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool ash_skey_generate_seed(uint8_t out_seed[ASH_ED25519_SEED_LEN],
+                            uint8_t out_pub[ASH_ED25519_PUB_LEN]) {
+    if ((out_seed == NULL) || (out_pub == NULL)) return false;
+    uint8_t sec[ASH_ED25519_SEC_LEN];
+    char b64[ASH_SKEY_B64_MAX];
+    for (unsigned attempt = 0u; attempt < 256u; ++attempt) {
+        if (!ash_csprng(out_seed, ASH_ED25519_SEED_LEN)) {
+            ash_secure_zero(sec, sizeof(sec));
+            return false;
+        }
+        ash_ed25519_keypair(out_seed, out_pub, sec);
+        ash_skey_encode_pub(out_pub, b64);
+        if (b64_is_alnum_only(b64)) {
+            ash_secure_zero(sec, sizeof(sec));
+            return true;
+        }
+    }
+    ash_secure_zero(sec, sizeof(sec));
+    return true;
+}
+
+void ash_skey_compute_tag(const uint8_t server_pub[ASH_ED25519_PUB_LEN],
+                          const uint8_t *prefix, size_t prefix_len,
+                          const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                          uint8_t out_tag[ASH_SKEY_TAG_LEN]) {
+    static const uint8_t k_dom[24] = {
+        'A', 's', 'h', 'D', 'e', 's', 'k', ' ',
+        's', 'e', 'r', 'v', 'e', 'r', ' ',
+        'a', 'c', 'c', 'e', 's', 's', ' ', 'v', '1'
+    };
+    uint8_t k_acc[ASH_SHA256_BYTES];
+    ash_sha256_ctx sc;
+    ash_sha256_init(&sc);
+    ash_sha256_update(&sc, k_dom, sizeof(k_dom));
+    ash_sha256_update(&sc, server_pub, ASH_ED25519_PUB_LEN);
+    ash_sha256_final(&sc, k_acc);
+
+    uint8_t mac[ASH_SHA256_BYTES];
+    ash_hmac_sha256_ctx hc;
+    ash_hmac_sha256_init(&hc, k_acc, sizeof(k_acc));
+    if ((prefix != NULL) && (prefix_len > 0u)) {
+        ash_hmac_sha256_update(&hc, prefix, prefix_len);
+    }
+    ash_hmac_sha256_update(&hc, nonce, ASH_SKEY_NONCE_LEN);
+    ash_hmac_sha256_final(&hc, mac);
+
+    memcpy(out_tag, mac, ASH_SKEY_TAG_LEN);
+    ash_secure_zero(k_acc, sizeof(k_acc));
+    ash_secure_zero(mac, sizeof(mac));
+}
+
+static size_t build_skey_sig_msg(const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                                 const uint8_t *prefix, size_t prefix_len,
+                                 uint8_t *stack_buf, size_t stack_cap,
+                                 uint8_t **out_ptr) {
+    static const uint8_t k_sig_dom[21] = {
+        'A', 's', 'h', 'D', 'e', 's', 'k', ' ',
+        's', 'e', 'r', 'v', 'e', 'r', ' ',
+        's', 'i', 'g', ' ', 'v', '1'
+    };
+    size_t need = sizeof(k_sig_dom) + ASH_SKEY_NONCE_LEN + prefix_len;
+    uint8_t *buf = stack_buf;
+    if (need > stack_cap) {
+        buf = (uint8_t *)malloc(need);
+        if (buf == NULL) return 0u;
+    }
+    memcpy(buf, k_sig_dom, sizeof(k_sig_dom));
+    memcpy(buf + sizeof(k_sig_dom), nonce, ASH_SKEY_NONCE_LEN);
+    if ((prefix != NULL) && (prefix_len > 0u)) {
+        memcpy(buf + sizeof(k_sig_dom) + ASH_SKEY_NONCE_LEN, prefix, prefix_len);
+    }
+    *out_ptr = buf;
+    return need;
+}
+
+void ash_skey_sign(const uint8_t server_sec[ASH_ED25519_SEC_LEN],
+                   const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                   const uint8_t *prefix, size_t prefix_len,
+                   uint8_t out_sig[ASH_ED25519_SIG_LEN]) {
+    uint8_t stack_buf[21u + ASH_SKEY_NONCE_LEN + 2048u];
+    uint8_t *msg = NULL;
+    size_t n = build_skey_sig_msg(nonce, prefix, prefix_len, stack_buf, sizeof(stack_buf), &msg);
+    if (n == 0u) {
+        memset(out_sig, 0, ASH_ED25519_SIG_LEN);
+        return;
+    }
+    ash_ed25519_sign(server_sec, msg, n, out_sig);
+    ash_secure_zero(msg, n);
+    if (msg != stack_buf) free(msg);
+}
+
+bool ash_skey_verify(const uint8_t server_pub[ASH_ED25519_PUB_LEN],
+                     const uint8_t nonce[ASH_SKEY_NONCE_LEN],
+                     const uint8_t *prefix, size_t prefix_len,
+                     const uint8_t sig[ASH_ED25519_SIG_LEN]) {
+    uint8_t stack_buf[21u + ASH_SKEY_NONCE_LEN + 2048u];
+    uint8_t *msg = NULL;
+    size_t n = build_skey_sig_msg(nonce, prefix, prefix_len, stack_buf, sizeof(stack_buf), &msg);
+    if (n == 0u) return false;
+    bool ok = ash_ed25519_verify(server_pub, msg, n, sig);
+    if (msg != stack_buf) free(msg);
+    return ok;
+}
+
+static bool write_private_seed_file(const char *path, const uint8_t seed[ASH_ED25519_SEED_LEN]) {
+    char content[66];
+    ash_hex_encode(seed, ASH_ED25519_SEED_LEN, content);
+    content[64] = '\n';
+    content[65] = '\0';
+
+    bool ok = false;
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen > 0) {
+        wchar_t *wpath = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+        if (wpath != NULL) {
+            (void)MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
+            PSECURITY_DESCRIPTOR sd = NULL;
+            SECURITY_ATTRIBUTES sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.nLength = (DWORD)sizeof(sa);
+            sa.bInheritHandle = FALSE;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)",
+                    SDDL_REVISION_1, &sd, NULL)) {
+                sa.lpSecurityDescriptor = sd;
+                HANDLE h = CreateFileW(wpath, GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (h != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0u;
+                    if (WriteFile(h, content, 65u, &written, NULL) && (written == 65u)) {
+                        ok = true;
+                    }
+                    CloseHandle(h);
+                }
+                LocalFree(sd);
+            }
+            free(wpath);
+        }
+    }
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, (mode_t)0600);
+    if (fd >= 0) {
+        size_t total = 0u;
+        while (total < 65u) {
+            ssize_t w = write(fd, content + total, 65u - total);
+            if (w <= 0) break;
+            total += (size_t)w;
+        }
+        (void)fchmod(fd, (mode_t)0600);
+        if ((close(fd) == 0) && (total == 65u)) {
+            ok = true;
+        }
+    }
+#endif
+    ash_secure_zero(content, sizeof(content));
+    return ok;
+}
+
+bool ash_skey_load_or_create_file(const char *path,
+                                  bool create_if_missing,
+                                  uint8_t out_seed[ASH_ED25519_SEED_LEN],
+                                  uint8_t out_pub[ASH_ED25519_PUB_LEN],
+                                  bool *out_created) {
+    if (out_created != NULL) *out_created = false;
+    if ((path == NULL) || (path[0] == '\0') || (out_seed == NULL) || (out_pub == NULL)) return false;
+
+    FILE *f = fopen(path, "rb");
+    if (f != NULL) {
+        char buf[128];
+        size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+        fclose(f);
+        buf[n] = '\0';
+        while ((n > 0u) && ((buf[n - 1u] == '\n') || (buf[n - 1u] == '\r') ||
+                            (buf[n - 1u] == ' ') || (buf[n - 1u] == '\t'))) {
+            buf[--n] = '\0';
+        }
+        bool ok = ash_hex_decode(buf, out_seed, ASH_ED25519_SEED_LEN);
+        ash_secure_zero(buf, sizeof(buf));
+        if (!ok) return false;
+        uint8_t sec[ASH_ED25519_SEC_LEN];
+        ash_ed25519_keypair(out_seed, out_pub, sec);
+        ash_secure_zero(sec, sizeof(sec));
+        return true;
+    }
+
+    if (!create_if_missing || (errno != ENOENT)) return false;
+    if (!ash_skey_generate_seed(out_seed, out_pub)) return false;
+    if (!write_private_seed_file(path, out_seed)) {
+        ash_secure_zero(out_seed, ASH_ED25519_SEED_LEN);
+        return false;
+    }
+    if (out_created != NULL) *out_created = true;
+    return true;
+}
+
+static uint32_t sha1_rotl(uint32_t v, unsigned n) {
+    return (v << n) | (v >> (32u - n));
+}
+
+static void sha1_compress(uint32_t h[5], const uint8_t block[64]) {
+    uint32_t w[80];
+    for (unsigned i = 0u; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u] << 24u) | ((uint32_t)block[i * 4u + 1u] << 16u) |
+               ((uint32_t)block[i * 4u + 2u] << 8u) | (uint32_t)block[i * 4u + 3u];
+    }
+    for (unsigned i = 16u; i < 80u; ++i) {
+        w[i] = sha1_rotl(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1u);
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (unsigned i = 0u; i < 80u; ++i) {
+        uint32_t f, k;
+        if (i < 20u) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999u;
+        } else if (i < 40u) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1u;
+        } else if (i < 60u) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDCu;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6u;
+        }
+        uint32_t tmp = sha1_rotl(a, 5u) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = sha1_rotl(b, 30u);
+        b = a;
+        a = tmp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+}
+
+void ash_sha1(const void *data, size_t len, uint8_t out[ASH_SHA1_BYTES]) {
+    if (out == NULL) return;
+    const uint8_t *src = (const uint8_t *)data;
+    uint32_t h[5] = { 0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u };
+    uint8_t blk[64];
+    size_t pos = 0u;
+
+    while ((pos + 64u) <= len) {
+        sha1_compress(h, src + pos);
+        pos += 64u;
+    }
+
+    size_t rem = len - pos;
+    memset(blk, 0, sizeof(blk));
+    if ((rem > 0u) && (src != NULL)) memcpy(blk, src + pos, rem);
+    blk[rem++] = 0x80u;
+    if (rem > 56u) {
+        sha1_compress(h, blk);
+        memset(blk, 0, sizeof(blk));
+    }
+    const uint64_t bits = (uint64_t)len * 8ULL;
+    for (unsigned i = 0u; i < 8u; ++i) {
+        blk[56u + i] = (uint8_t)((bits >> (56u - (i * 8u))) & 0xFFULL);
+    }
+    sha1_compress(h, blk);
+
+    for (unsigned i = 0u; i < 5u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)((h[i] >> 24u) & 0xFFu);
+        out[i * 4u + 1u] = (uint8_t)((h[i] >> 16u) & 0xFFu);
+        out[i * 4u + 2u] = (uint8_t)((h[i] >> 8u) & 0xFFu);
+        out[i * 4u + 3u] = (uint8_t)(h[i] & 0xFFu);
+    }
 }

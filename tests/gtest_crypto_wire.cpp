@@ -5,6 +5,7 @@
 #include "ash_wire.h"
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 TEST(CryptoPrimitives, SipHash24OfficialVector) {
@@ -566,4 +567,156 @@ TEST(WireCodec, V1WolCapabilityAndMessagesKeepRegUntouchedAndStayAntiAmplificati
     EXPECT_EQ(std::memcmp(parsed.wol_mac, mac, 6u), 0);
     EXPECT_EQ(std::memcmp(parsed.wol_ip, ip, 4u), 0);
     EXPECT_EQ(parsed.wol_prefix, 24u);
+}
+
+TEST(Rdv1Codec, ServerKeyExtensionsAndBadKey) {
+    EXPECT_EQ((unsigned)ASH_RDV1_BAD_KEY, 0x25u);
+    EXPECT_EQ((unsigned)ASH_MAX_FRAME_PAYLOAD, 2048u);
+
+    uint8_t seed[ASH_ED25519_SEED_LEN], pub[ASH_ED25519_PUB_LEN], sec[ASH_ED25519_SEC_LEN];
+    ASSERT_TRUE(ash_skey_generate_seed(seed, pub));
+    ash_ed25519_keypair(seed, pub, sec);
+
+    char b64[ASH_SKEY_B64_MAX];
+    ash_skey_encode_pub(pub, b64);
+    EXPECT_EQ(std::strlen(b64), 43u);
+    uint8_t parsed_pub[ASH_ED25519_PUB_LEN];
+    ASSERT_TRUE(ash_skey_parse_pub(b64, parsed_pub));
+    EXPECT_EQ(std::memcmp(parsed_pub, pub, sizeof(pub)), 0);
+
+    const uint8_t nonce[ASH_SKEY_NONCE_LEN] = { 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u };
+    ash_rdv1_msg_t lk, dec;
+    std::memset(&lk, 0, sizeof(lk));
+    lk.type  = ASH_RDV1_LOOKUP;
+    lk.req   = 0x12345678u;
+    lk.ncand = 1u;
+    std::strcpy(lk.name, "987654321");
+    ASSERT_TRUE(ash_ep_parse("10.0.0.5:44101", 0u, &lk.cand[0]));
+
+    uint8_t wire[512];
+    size_t wn = ash_rdv1_build_signed_req(wire, sizeof(wire), &lk, pub, nonce);
+    ASSERT_GT(wn, ASH_SKEY_EXT_REQ_BYTES);
+    ASSERT_TRUE(ash_rdv1_parse(wire, wn, &dec));
+    EXPECT_EQ(dec.has_skey_req, 1u);
+    EXPECT_EQ(std::memcmp(dec.skey_nonce, nonce, sizeof(nonce)), 0);
+
+    uint8_t tag[ASH_SKEY_TAG_LEN];
+    ash_skey_compute_tag(pub, wire, dec.skey_prefix_len, dec.skey_nonce, tag);
+    EXPECT_EQ(std::memcmp(tag, dec.skey_tag, sizeof(tag)), 0);
+
+    ash_rdv1_msg_t nf;
+    std::memset(&nf, 0, sizeof(nf));
+    nf.type = ASH_RDV1_NOTFOUND;
+    nf.req  = lk.req;
+    size_t nn = ash_rdv1_build_signed_rsp(wire, sizeof(wire), &nf, sec, nonce);
+    ASSERT_EQ(nn, 6u + ASH_SKEY_EXT_RSP_BYTES);
+    ASSERT_TRUE(ash_rdv1_parse(wire, nn, &dec));
+    EXPECT_EQ(dec.has_skey_rsp, 1u);
+    EXPECT_TRUE(ash_skey_verify(pub, nonce, wire, dec.skey_prefix_len, dec.skey_sig));
+
+    ash_rdv1_msg_t bk;
+    std::memset(&bk, 0, sizeof(bk));
+    bk.type = ASH_RDV1_BAD_KEY;
+    bk.req  = lk.req;
+    size_t bn = ash_rdv1_build(wire, sizeof(wire), &bk);
+    ASSERT_EQ(bn, 6u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, bn, &dec));
+    EXPECT_EQ(dec.type, (uint8_t)ASH_RDV1_BAD_KEY);
+    EXPECT_EQ(dec.req, lk.req);
+}
+
+TEST(WireCodec, Rfc6455WebSocketHandshakeAndMaskedFrames) {
+    /* 1. RFC 6455 §4.2.2 test vector */
+    const char *ws_req =
+        "GET /ws HTTP/1.1\r\n"
+        "Host: relay.example.com\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: keep-alive, Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "X-Real-IP: 203.0.113.45\r\n\r\n";
+    char resp[256] = {};
+    ash_ep_t real_ip;
+    int got = ash_ws_accept_handshake((const uint8_t *)ws_req, std::strlen(ws_req),
+                                      resp, sizeof(resp), &real_ip);
+    ASSERT_EQ(got, (int)std::strlen(ws_req));
+    EXPECT_NE(std::strstr(resp, "HTTP/1.1 101 Switching Protocols\r\n"), nullptr);
+    EXPECT_NE(std::strstr(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"), nullptr);
+    EXPECT_EQ(real_ip.fam, 4u);
+    EXPECT_EQ(real_ip.ip[0], 203u);
+    EXPECT_EQ(real_ip.ip[1], 0u);
+    EXPECT_EQ(real_ip.ip[2], 113u);
+    EXPECT_EQ(real_ip.ip[3], 45u);
+
+    /* Partial HTTP header -> 0; oversized >2048 B without end -> -1 */
+    EXPECT_EQ(ash_ws_accept_handshake((const uint8_t *)ws_req, 20u, resp, sizeof(resp), nullptr), 0);
+    std::string big_req = "GET /ws HTTP/1.1\r\nX-Pad: " + std::string(2060u, 'a') + "\r\n\r\n";
+    EXPECT_EQ(ash_ws_accept_handshake((const uint8_t *)big_req.data(), big_req.size(),
+                                      resp, sizeof(resp), nullptr), -1);
+
+    /* Non-websocket Upgrade (legacy ashdesk-relay/1) rejected by WS parser, accepted by ash_tcp_frame_decode */
+    const char *leg_req = "GET /ashdesk-relay HTTP/1.1\r\nHost: x\r\nUpgrade: ashdesk-relay/1\r\n\r\n";
+    EXPECT_EQ(ash_ws_accept_handshake((const uint8_t *)leg_req, std::strlen(leg_req),
+                                      resp, sizeof(resp), nullptr), -1);
+
+    /* 2. Encode/Decode round-trip for 125 B and 1200 B binary frames */
+    auto build_masked = [](uint8_t fin_op, const uint8_t *pl, size_t plen, std::vector<uint8_t> &out) {
+        out.clear();
+        out.push_back(fin_op);
+        if (plen <= 125u) {
+            out.push_back((uint8_t)(0x80u | plen));
+        } else {
+            out.push_back(0x80u | 126u);
+            out.push_back((uint8_t)(plen >> 8u));
+            out.push_back((uint8_t)(plen & 0xFFu));
+        }
+        const uint8_t mask[4] = { 0x37u, 0xFAu, 0x21u, 0x3Du };
+        out.insert(out.end(), mask, mask + 4u);
+        for (size_t i = 0u; i < plen; ++i) out.push_back((uint8_t)(pl[i] ^ mask[i & 3u]));
+    };
+
+    for (size_t sz : { size_t{125u}, size_t{1200u} }) {
+        std::vector<uint8_t> pl(sz);
+        for (size_t i = 0u; i < sz; ++i) pl[i] = (uint8_t)((i * 29u) & 0xFFu);
+
+        std::vector<uint8_t> cli_wire;
+        build_masked(0x82u, pl.data(), sz, cli_wire);
+        uint8_t dec_pl[ASH_MAX_FRAME_PAYLOAD];
+        size_t dec_len = 0u;
+        uint8_t op = 0u;
+        EXPECT_EQ(ash_ws_frame_decode(cli_wire.data(), cli_wire.size() - 1u,
+                                      dec_pl, sizeof(dec_pl), &dec_len, &op), 0);
+        ASSERT_EQ(ash_ws_frame_decode(cli_wire.data(), cli_wire.size(),
+                                      dec_pl, sizeof(dec_pl), &dec_len, &op), (int)cli_wire.size());
+        EXPECT_EQ(op, 0x02u);
+        ASSERT_EQ(dec_len, sz);
+        EXPECT_EQ(std::memcmp(dec_pl, pl.data(), sz), 0);
+
+        uint8_t srv_wire[4u + ASH_MAX_FRAME_PAYLOAD];
+        size_t sn = ash_tcp_frame_encode(ASH_TCP_FRAME_WEBSOCKET, pl.data(), sz, srv_wire, sizeof(srv_wire));
+        ASSERT_GT(sn, sz);
+        EXPECT_EQ(srv_wire[0], 0x82u);
+        EXPECT_EQ((srv_wire[1] & 0x80u), 0u);
+    }
+
+    /* 3. Security violations return -1 at header check */
+    uint8_t bad_unmasked[4] = { 0x82u, 0x02u, 0x41u, 0x42u };
+    uint8_t dec_out[ASH_MAX_FRAME_PAYLOAD];
+    size_t out_l = 0u;
+    uint8_t op = 0u;
+    EXPECT_EQ(ash_ws_frame_decode(bad_unmasked, sizeof(bad_unmasked), dec_out, sizeof(dec_out), &out_l, &op), -1);
+
+    uint8_t bad_rsv[7] = { 0xC2u, 0x81u, 1u, 2u, 3u, 4u, 5u };
+    EXPECT_EQ(ash_ws_frame_decode(bad_rsv, sizeof(bad_rsv), dec_out, sizeof(dec_out), &out_l, &op), -1);
+
+    uint8_t bad_frag[7] = { 0x02u, 0x81u, 1u, 2u, 3u, 4u, 5u };
+    EXPECT_EQ(ash_ws_frame_decode(bad_frag, sizeof(bad_frag), dec_out, sizeof(dec_out), &out_l, &op), -1);
+
+    /* Declared length 2049 > ASH_MAX_FRAME_PAYLOAD (2048) rejected from 4B header alone */
+    uint8_t bad_big[4] = { 0x82u, 0x80u | 126u, (uint8_t)(2049u >> 8u), (uint8_t)(2049u & 0xFFu) };
+    EXPECT_EQ(ash_ws_frame_decode(bad_big, sizeof(bad_big), dec_out, sizeof(dec_out), &out_l, &op), -1);
+
+    /* 64-bit length (len7 == 127) rejected immediately */
+    uint8_t bad_64[2] = { 0x82u, 0xFFu };
+    EXPECT_EQ(ash_ws_frame_decode(bad_64, sizeof(bad_64), dec_out, sizeof(dec_out), &out_l, &op), -1);
 }

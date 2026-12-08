@@ -44,7 +44,7 @@ target_compile_options(ash_core PRIVATE "$<$<COMPILE_LANGUAGE:C>:${ASH_WARN}>")
 
 if(WIN32)
   target_compile_definitions(ash_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-  target_link_libraries(ash_core PUBLIC ws2_32 bcrypt)
+  target_link_libraries(ash_core PUBLIC ws2_32 bcrypt advapi32)
 else()
   find_package(Threads REQUIRED)
   target_compile_definitions(ash_core PUBLIC _GNU_SOURCE _POSIX_C_SOURCE=200809L)
@@ -64,6 +64,11 @@ target_link_libraries(ash_bench PRIVATE ash_core)
 target_compile_options(ash_bench PRIVATE "$<$<COMPILE_LANGUAGE:C>:${ASH_WARN}>")
 
 enable_testing()
+
+add_executable(test_ash_skey tests/test_ash_skey.c)
+target_link_libraries(test_ash_skey PRIVATE ash_core)
+target_compile_options(test_ash_skey PRIVATE "$<$<COMPILE_LANGUAGE:C>:${ASH_WARN}>")
+add_test(NAME test_ash_skey COMMAND test_ash_skey)
 
 set(ASH_HAVE_GTEST OFF)
 if(WIN32)

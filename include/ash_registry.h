@@ -36,6 +36,8 @@ typedef struct {
     uint8_t  wol_req_cnt;
     uint8_t  wol_verifier[ASH_WOL_VERIFIER_LEN];
     uint64_t wol_win_us;
+    uint8_t  has_skey;
+    uint8_t  reg_nonce[ASH_SKEY_NONCE_LEN];
 } ash_host_entry_t;
 
 typedef struct {
@@ -156,6 +158,8 @@ void ash_registry_sweep_step(ash_registry_t *reg, uint64_t now_us);
 typedef struct {
     ash_ep_t obs;
     uint64_t tcp_conn_id;
+    uint8_t  has_skey;
+    uint8_t  reg_nonce[ASH_SKEY_NONCE_LEN];
 } ash_wol_peer_t;
 
 bool ash_registry_on_wol_reg(ash_registry_t *reg,

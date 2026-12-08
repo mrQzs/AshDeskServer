@@ -8,7 +8,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/opt/ashdesk-server/ash_server --mode all --port 44200 --tcp-port 443 --metrics-port 18388 --keystore /var/lib/ashdesk-server/devices.db --stats-interval 60
+ExecStart=/opt/ashdesk-server/ash_server --mode all --port 44200 --tcp-port 443 --metrics-port 18388 --keystore /var/lib/ashdesk-server/devices.db --server-key-file /var/lib/ashdesk-server/server.key --require-key --stats-interval 60
 # Runs as a throwaway user; binding TCP 443 is the only privilege it needs
 DynamicUser=yes
 StateDirectory=ashdesk-server

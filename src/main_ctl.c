@@ -15,6 +15,8 @@ static void usage(void) {
         "用法:\n"
         "  ash_ctl gen-secret\n"
         "  ash_ctl gen-devkey\n"
+        "  ash_ctl gen-server-key [--out <文件>]\n"
+        "  ash_ctl show-server-key --file <文件>\n"
         "  ash_ctl issue-license --secret <64位HEX> --tier free|pro|vip|dedicated "
         "[--kbps N] [--pool-id N] [--days N] [--device 名称]\n"
         "  ash_ctl verify-license --secret <64位HEX> --token <80位HEX> [--device 名称]\n"
@@ -54,6 +56,66 @@ static int cmd_gen_devkey(void) {
     ash_secure_zero(seed, sizeof(seed));
     ash_secure_zero(sec, sizeof(sec));
     printf("seed=%s\npubkey=%s\nsecret=%s\n", seed_hex, pub_hex, sec_hex);
+    return 0;
+}
+
+static int cmd_gen_server_key(int argc, char **argv) {
+    const char *out_path = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if ((strcmp(argv[i], "--out") == 0) && ((i + 1) < argc)) {
+            out_path = argv[++i];
+        } else {
+            return 2;
+        }
+    }
+    uint8_t seed[ASH_ED25519_SEED_LEN], pub[ASH_ED25519_PUB_LEN];
+    char b64[ASH_SKEY_B64_MAX];
+    if (out_path != NULL) {
+        FILE *existing = fopen(out_path, "rb");
+        if (existing != NULL) {
+            fclose(existing);
+            fprintf(stderr, "错误: 文件已存在: %s\n", out_path);
+            return 1;
+        }
+        bool created = false;
+        if (!ash_skey_load_or_create_file(out_path, true, seed, pub, &created) || !created) {
+            fprintf(stderr, "写入密钥文件失败: %s\n", out_path);
+            return 1;
+        }
+        ash_secure_zero(seed, sizeof(seed));
+        ash_skey_encode_pub(pub, b64);
+        printf("pubkey=%s\nfile=%s\n", b64, out_path);
+        return 0;
+    }
+    if (!ash_skey_generate_seed(seed, pub)) return 1;
+    char seed_hex[65];
+    ash_hex_encode(seed, sizeof(seed), seed_hex);
+    ash_secure_zero(seed, sizeof(seed));
+    ash_skey_encode_pub(pub, b64);
+    printf("seed=%s\npubkey=%s\n", seed_hex, b64);
+    ash_secure_zero(seed_hex, sizeof(seed_hex));
+    return 0;
+}
+
+static int cmd_show_server_key(int argc, char **argv) {
+    const char *path = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if ((strcmp(argv[i], "--file") == 0) && ((i + 1) < argc)) {
+            path = argv[++i];
+        } else {
+            return 2;
+        }
+    }
+    if (path == NULL) return 2;
+    uint8_t seed[ASH_ED25519_SEED_LEN], pub[ASH_ED25519_PUB_LEN];
+    if (!ash_skey_load_or_create_file(path, false, seed, pub, NULL)) {
+        fprintf(stderr, "读取服务器密钥文件失败: %s\n", path);
+        return 1;
+    }
+    ash_secure_zero(seed, sizeof(seed));
+    char b64[ASH_SKEY_B64_MAX];
+    ash_skey_encode_pub(pub, b64);
+    printf("pubkey=%s\n", b64);
     return 0;
 }
 
@@ -160,6 +222,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "gen-secret") == 0)     return cmd_gen_secret();
     if (strcmp(argv[1], "gen-devkey") == 0)     return cmd_gen_devkey();
+    if (strcmp(argv[1], "gen-server-key") == 0) return cmd_gen_server_key(argc, argv);
+    if (strcmp(argv[1], "show-server-key") == 0) return cmd_show_server_key(argc, argv);
     if (strcmp(argv[1], "issue-license") == 0)  return cmd_issue_license(argc, argv);
     if (strcmp(argv[1], "verify-license") == 0) return cmd_verify_license(argc, argv);
 

@@ -28,7 +28,9 @@ typedef struct {
     const char         *bind_ip;          /* Default "::" (dual-stack IPv4 + IPv6) */
     uint16_t            udp_port;         /* Primary UDP signaling/relay port (default 44200, 0=auto) */
     bool                enable_nat_probe; /* Bind udp_port + 1 for Cone/Symmetric NAT detection */
-    uint16_t            tcp_port;         /* TCP 443 fallback port (0 = disabled) */
+    uint16_t            tcp_port;         /* TCP 443 fallback port (0 = disabled; accepts RFC4571/TLS/WS) */
+    uint16_t            ws_port;          /* Optional dedicated WebSocket port for reverse proxy (0 = off) */
+    ash_ep_t            trusted_proxy;    /* Trusted proxy IP for X-Real-IP / X-Forwarded-For (fam=0 -> loopback only) */
     uint16_t            metrics_port;     /* Optional HTTP /metrics & /healthz port (0 = disabled) */
     const char         *metrics_bind_ip;  /* Default "127.0.0.1" */
 
@@ -66,6 +68,11 @@ typedef struct {
     ash_ep_t            public_udp_ep;    /* Advertised public UDP endpoint for Relay */
     ash_ep_t            public_tcp_ep;    /* Advertised public TCP 443 endpoint for Relay */
     ash_ep_t            upstream_id_ep;   /* In ASH_MODE_RELAY: ID server UDP endpoint for heartbeats */
+
+    /* Server Key Pinning (A1-01) */
+    bool                has_server_key;
+    bool                require_server_key;
+    uint8_t             server_seed[32];
 } ash_server_cfg_t;
 
 typedef struct ash_server_s ash_server_t;
@@ -80,9 +87,11 @@ void          ash_server_destroy(ash_server_t *srv);
 uint16_t ash_server_udp_port(const ash_server_t *srv);
 uint16_t ash_server_probe_port(const ash_server_t *srv);
 uint16_t ash_server_tcp_port(const ash_server_t *srv);
+uint16_t ash_server_ws_port(const ash_server_t *srv);
 uint16_t ash_server_metrics_port(const ash_server_t *srv);
 size_t   ash_server_allocated_bytes(const ash_server_t *srv);
 size_t   ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap);
+bool     ash_server_get_pubkey(const ash_server_t *srv, uint8_t out_pub[ASH_ED25519_PUB_LEN]);
 
 #ifdef __cplusplus
 }

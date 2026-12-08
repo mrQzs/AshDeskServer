@@ -15,6 +15,10 @@ extern "C" {
 #define ASH_REJECT_MAGIC     0x4Au  /* 'J': Explicit reject notification */
 #define ASH_EXT_MAGIC        0xE1u  /* v1 trailing extension marker */
 #define ASH_OWN_EXT          0xE2u  /* v1 REG trailing ownership proof: pub[32] | nonce[8] | sig[64] */
+#define ASH_SKEY_REQ_EXT     0xE3u  /* Server key pin request ext: nonce[8] | tag[16] */
+#define ASH_SKEY_RSP_EXT     0xE4u  /* Server key pin response ext: nonce[8] | sig[64] */
+#define ASH_SKEY_EXT_REQ_BYTES (1u + ASH_SKEY_NONCE_LEN + ASH_SKEY_TAG_LEN)
+#define ASH_SKEY_EXT_RSP_BYTES (1u + ASH_SKEY_NONCE_LEN + ASH_ED25519_SIG_LEN)
 #define ASH_OWN_NONCE_LEN    8u
 #define ASH_OWN_EXT_BYTES    (1u + ASH_ED25519_PUB_LEN + ASH_OWN_NONCE_LEN + ASH_ED25519_SIG_LEN)
 
@@ -114,6 +118,8 @@ typedef enum {
     ASH_RDV1_WOL_REQ         = 0x22,
     ASH_RDV1_WOL_ACK         = 0x23,
     ASH_RDV1_WOL_PUSH        = 0x24,
+    /* Server key pin rejection (A1-01), placed at 0x25 (37) to avoid v2 0x10..0x1E & WoL 0x20..0x24. */
+    ASH_RDV1_BAD_KEY         = 0x25,
 
     /* v2 Production Authenticated Signaling & Cluster Control */
     ASH_MSG_COOKIE_CHALLENGE = 0x10,
@@ -166,9 +172,22 @@ typedef struct {
     uint8_t  wol_ip[ASH_WOL_IPV4_LEN];
     uint8_t  wol_verifier[ASH_WOL_VERIFIER_LEN];
     uint8_t  wol_tok[ASH_WOL_TOK_LEN];
+    /* Server Key Pinning (0xE3 on requests, 0xE4 on server responses) */
+    uint8_t  has_skey_req;
+    uint8_t  has_skey_rsp;
+    uint8_t  skey_nonce[ASH_SKEY_NONCE_LEN];
+    uint8_t  skey_tag[ASH_SKEY_TAG_LEN];
+    uint8_t  skey_sig[ASH_ED25519_SIG_LEN];
+    size_t   skey_prefix_len;
 } ash_rdv1_msg_t;
 
 size_t ash_rdv1_build(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m);
+size_t ash_rdv1_build_signed_req(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m,
+                                 const uint8_t server_pub[ASH_ED25519_PUB_LEN],
+                                 const uint8_t nonce[ASH_SKEY_NONCE_LEN]);
+size_t ash_rdv1_build_signed_rsp(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m,
+                                 const uint8_t server_sec[ASH_ED25519_SEC_LEN],
+                                 const uint8_t nonce[ASH_SKEY_NONCE_LEN]);
 bool   ash_rdv1_parse(const uint8_t *buf, size_t len, ash_rdv1_msg_t *out);
 /* Value of a 9-digit AshDesk number (first digit 1-9), or 0 when the name is not a number */
 uint32_t ash_rdv1_number_value(const char *name);
@@ -371,11 +390,12 @@ bool   ash_parse_node_hb(const uint8_t *buf, size_t len,
                          const uint8_t cluster_secret[32],
                          ash_msg_node_hb_t *out);
 
-/* ---------------- TCP 443 Framing (RFC 4571 / TLS 1.2+ AppData / HTTP Upgrade) ---------------- */
+/* ---------------- TCP 443 Framing (RFC 4571 / TLS 1.2+ AppData / HTTP Upgrade / RFC 6455 WS) ---------------- */
 typedef enum {
-    ASH_TCP_FRAME_UNKNOWN = 0,
-    ASH_TCP_FRAME_RFC4571 = 1,  /* [len_be16][payload] */
-    ASH_TCP_FRAME_TLS_APP = 2   /* [0x17 0x03 0x03 len_be16][payload] */
+    ASH_TCP_FRAME_UNKNOWN   = 0,
+    ASH_TCP_FRAME_RFC4571   = 1, /* [len_be16][payload] */
+    ASH_TCP_FRAME_TLS_APP   = 2, /* [0x17 0x03 0x03 len_be16][payload] */
+    ASH_TCP_FRAME_WEBSOCKET = 3  /* RFC 6455 binary frames (server->client unmasked, 2..4 B hdr) */
 } ash_tcp_frame_mode_t;
 
 size_t ash_tcp_frame_encode(ash_tcp_frame_mode_t mode,
@@ -388,6 +408,22 @@ int ash_tcp_frame_decode(ash_tcp_frame_mode_t *inout_mode,
                          const uint8_t *in, size_t in_len,
                          const uint8_t **out_payload, size_t *out_payload_len,
                          bool *out_need_http_101);
+
+/* RFC 6455 HTTP Upgrade parser + Sec-WebSocket-Accept response generator (A2-01).
+ * Returns >0 consumed bytes if valid WebSocket upgrade, 0 if incomplete, -1 if not WS or invalid. */
+int ash_ws_accept_handshake(const uint8_t *in, size_t in_len,
+                            char *out_101, size_t out_cap,
+                            ash_ep_t *opt_real_ip);
+
+/* Decodes one client->server masked RFC 6455 frame (FIN=1, RSV=0, MASK=1, len<=ASH_MAX_FRAME_PAYLOAD).
+ * Returns >0 consumed bytes, 0 if incomplete, -1 on protocol violation or oversized length. */
+int ash_ws_frame_decode(const uint8_t *in, size_t in_len,
+                        uint8_t *out_payload, size_t out_cap,
+                        size_t *out_len, uint8_t *out_opcode);
+
+/* Encodes an unmasked server->client WebSocket control frame (0x8 Pong / 0x8 Close). */
+size_t ash_ws_encode_ctrl(uint8_t opcode, const uint8_t *payload, size_t payload_len,
+                          uint8_t *out, size_t cap);
 
 #ifdef __cplusplus
 }

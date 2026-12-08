@@ -82,7 +82,14 @@ bash tools/verify_all.sh
   --free-bw-kbps 2000 \
   --free-pool-kbps 50000 \
   --metrics-port 44280 \
-  --keystore ./devices_pin.db
+  --keystore ./devices_pin.db \
+  --server-key-file ./server.key \
+  --require-key
+```
+`--server-key-file` 若文件不存在会自动生成 Ed25519 私钥种子（`0600` 权限）并打印 43 位 Base64 公钥；也可事先生成并分发公钥：
+```bash
+./ash_ctl gen-server-key --out /var/lib/ashdesk-server/server.key
+./ash_ctl show-server-key --file /var/lib/ashdesk-server/server.key
 ```
 现有 `AshDesk` 被控端与主控端可直接连接：
 ```bash
@@ -147,6 +154,18 @@ install -d /opt/ashdesk-server && install -m 755 ash_server /opt/ashdesk-server/
 install -m 644 deploy/ashdesk-server.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now ashdesk-server
 journalctl -u ashdesk-server -f        # 日志；/metrics 只在本机 127.0.0.1:18388
+```
+
+### 6. WebSocket 与 TLS 反向代理（Nginx / Caddy）
+`ash_server` 在现有 `--tcp-port 443` 上同时自动识别 RFC 4571 裸 TCP、TLS AppData 与标准 RFC 6455 WebSocket（`/ws`）。若前面挂 Nginx / Caddy 卸载 TLS（`wss://`），可用 `--ws-port 44380` 单独监听回源 WebSocket 口，默认仅信任本机回环发来的 `X-Real-IP` / `X-Forwarded-For`（若反代在另一台内网机器上，可加 `--trusted-proxy <反代IP>`）：
+```nginx
+location /ws {
+    proxy_pass http://127.0.0.1:44380;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Real-IP $remote_addr;
+}
 ```
 
 ## 许可

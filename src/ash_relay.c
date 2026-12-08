@@ -299,14 +299,47 @@ void ash_relay_on_host_rebind(ash_relay_table_t *rt,
     }
 }
 
-bool ash_relay_nat_peer(ash_relay_table_t *rt,
-                        uint32_t sess,
-                        uint32_t tok,
-                        uint64_t now_us,
-                        ash_ep_t *tester_main,
-                        ash_ep_t *peer_ep,
-                        uint64_t *peer_tcp_conn) {
-    if ((sess == 0u) || (tok == 0u)) return false;
+void ash_relay_set_skey_nonces(ash_relay_table_t *rt,
+                               uint32_t sess,
+                               bool host_has_skey,
+                               const uint8_t host_nonce[ASH_SKEY_NONCE_LEN],
+                               bool cli_has_skey,
+                               const uint8_t cli_nonce[ASH_SKEY_NONCE_LEN]) {
+    if ((rt == NULL) || (sess == 0u)) return;
+    ash_relay_shard_t *sh = &rt->shards[sess & (ASH_RELAY_SHARDS - 1u)];
+    ash_mutex_lock(&sh->mu);
+    for (uint32_t i = 0u; i < sh->cap; ++i) {
+        ash_relay_sess_t *s = &sh->slots[i];
+        if (s->sess == sess) {
+            s->h_has_skey = host_has_skey ? 1u : 0u;
+            if (host_has_skey && (host_nonce != NULL)) {
+                memcpy(s->h_skey_nonce, host_nonce, ASH_SKEY_NONCE_LEN);
+            } else {
+                memset(s->h_skey_nonce, 0, ASH_SKEY_NONCE_LEN);
+            }
+            s->c_has_skey = cli_has_skey ? 1u : 0u;
+            if (cli_has_skey && (cli_nonce != NULL)) {
+                memcpy(s->c_skey_nonce, cli_nonce, ASH_SKEY_NONCE_LEN);
+            } else {
+                memset(s->c_skey_nonce, 0, ASH_SKEY_NONCE_LEN);
+            }
+            break;
+        }
+    }
+    ash_mutex_unlock(&sh->mu);
+}
+
+bool ash_relay_nat_peer_ex(ash_relay_table_t *rt,
+                           uint32_t sess,
+                           uint32_t tok,
+                           uint64_t now_us,
+                           ash_ep_t *tester_main,
+                           ash_ep_t *peer_ep,
+                           uint64_t *peer_tcp_conn,
+                           bool *peer_has_skey,
+                           uint8_t peer_skey_nonce[ASH_SKEY_NONCE_LEN]) {
+    if (peer_has_skey != NULL) *peer_has_skey = false;
+    if ((rt == NULL) || (sess == 0u) || (tok == 0u)) return false;
     ash_relay_shard_t *sh = &rt->shards[sess & (ASH_RELAY_SHARDS - 1u)];
     ash_mutex_lock(&sh->mu);
     const ash_relay_sess_t *s = shard_find_sess(sh, sess, now_us, rt->cfg.sess_ttl_us, NULL);
@@ -316,9 +349,32 @@ bool ash_relay_nat_peer(ash_relay_table_t *rt,
         *tester_main   = host ? s->h_ep : s->c_ep;
         *peer_ep       = host ? s->c_ep : s->h_ep;
         *peer_tcp_conn = host ? s->c_tcp_conn : s->h_tcp_conn;
+        if (peer_has_skey != NULL) {
+            *peer_has_skey = host ? (s->c_has_skey != 0u) : (s->h_has_skey != 0u);
+        }
+        if (peer_skey_nonce != NULL) {
+            if (host && (s->c_has_skey != 0u)) {
+                memcpy(peer_skey_nonce, s->c_skey_nonce, ASH_SKEY_NONCE_LEN);
+            } else if (!host && (s->h_has_skey != 0u)) {
+                memcpy(peer_skey_nonce, s->h_skey_nonce, ASH_SKEY_NONCE_LEN);
+            } else {
+                memset(peer_skey_nonce, 0, ASH_SKEY_NONCE_LEN);
+            }
+        }
     }
     ash_mutex_unlock(&sh->mu);
     return ok;
+}
+
+bool ash_relay_nat_peer(ash_relay_table_t *rt,
+                        uint32_t sess,
+                        uint32_t tok,
+                        uint64_t now_us,
+                        ash_ep_t *tester_main,
+                        ash_ep_t *peer_ep,
+                        uint64_t *peer_tcp_conn) {
+    return ash_relay_nat_peer_ex(rt, sess, tok, now_us, tester_main, peer_ep,
+                                 peer_tcp_conn, NULL, NULL);
 }
 
 static bool consume_pool_qos_locked(ash_relay_table_t *rt,
