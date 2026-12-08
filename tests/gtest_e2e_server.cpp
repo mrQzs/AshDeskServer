@@ -939,3 +939,232 @@ TEST_F(ServerEnv, DistributedIdAndRelayClusterPlusTcp443FirewallBridgeAndMetrics
     ash_server_destroy(rl_srv);
     ash_server_destroy(id_srv);
 }
+
+TEST_F(ServerEnv, WolRelayVerifiesTargetSubnetSelectsSamePublicIpNeighborAndEnforcesTokenAndRateLimit) {
+    ash_server_cfg_t cfg;
+    ash_server_cfg_defaults(&cfg);
+    cfg.bind_ip      = "127.0.0.1";
+    cfg.udp_port     = 0u;
+    cfg.host_ttl_sec = 1ULL;
+
+    ash_server_t *srv = ash_server_create(&cfg);
+    ASSERT_NE(srv, nullptr);
+    ASSERT_TRUE(ash_server_start(srv));
+
+    struct sockaddr_in srv_sa;
+    std::memset(&srv_sa, 0, sizeof(srv_sa));
+    srv_sa.sin_family      = AF_INET;
+    srv_sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    srv_sa.sin_port        = htons(ash_server_udp_port(srv));
+
+    uint16_t pa = 0u, pb = 0u, pc = 0u, pd = 0u, pcli = 0u;
+    ash_sock_t sock_a   = open_blocking_udp(&pa);
+    ash_sock_t sock_b   = open_blocking_udp(&pb);
+    ash_sock_t sock_c   = open_blocking_udp(&pc);
+    ash_sock_t sock_d   = open_blocking_udp(&pd);
+    ash_sock_t sock_cli = open_blocking_udp(&pcli);
+    ASSERT_NE(sock_a, ASH_INVALID_SOCK);
+    ASSERT_NE(sock_b, ASH_INVALID_SOCK);
+    ASSERT_NE(sock_c, ASH_INVALID_SOCK);
+    ASSERT_NE(sock_d, ASH_INVALID_SOCK);
+    ASSERT_NE(sock_cli, ASH_INVALID_SOCK);
+
+    auto send_reg = [&](ash_sock_t s, const char *name, const char *cand, uint8_t flags, ash_rdv1_msg_t *out_ok) {
+        ash_rdv1_msg_t reg;
+        std::memset(&reg, 0, sizeof(reg));
+        reg.type       = ASH_RDV1_REG;
+        reg.host_flags = flags;
+        std::strcpy(reg.name, name);
+        reg.ncand = 1u;
+        ASSERT_TRUE(ash_ep_parse(cand, 0u, &reg.cand[0]));
+        uint8_t buf[256], rx[256];
+        size_t n = ash_rdv1_build(buf, sizeof(buf), &reg);
+        ASSERT_GT(n, 0u);
+        ASSERT_EQ((int)sendto(s, (const char *)buf, (ash_io_len_t)n, 0,
+                              (const struct sockaddr *)&srv_sa, sizeof(srv_sa)), (int)n);
+        int r = (int)recvfrom(s, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr);
+        ASSERT_GT(r, 0);
+        ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, out_ok));
+        EXPECT_EQ(out_ok->type, ASH_RDV1_REG_OK);
+    };
+
+    /* 1. Register B (192.168.10.50/24), A (192.168.10.12/24), C (192.168.20.9/24), D (10.88.0.50/24) */
+    ash_rdv1_msg_t ok_a, ok_b, ok_c, ok_d;
+    send_reg(sock_b, "wol-b", "192.168.10.50:44100", ASH_HF_DTLS_READY | ASH_HF_WOL_OK, &ok_b);
+    EXPECT_NE((uint32_t)(ok_b.host_flags & ASH_SRVF_WOL), 0u);
+    send_reg(sock_a, "wol-a", "192.168.10.12:44100", ASH_HF_DTLS_READY | ASH_HF_WOL_OK, &ok_a);
+    send_reg(sock_c, "wol-c", "192.168.20.9:44100",  ASH_HF_DTLS_READY | ASH_HF_WOL_OK, &ok_c);
+    send_reg(sock_d, "wol-d", "10.88.0.50:44100",    ASH_HF_DTLS_READY | ASH_HF_WOL_OK, &ok_d);
+
+    /* Legacy host without ASH_HF_WOL_OK gets legacy REG_OK without ASH_SRVF_WOL */
+    uint16_t pleg = 0u;
+    ash_sock_t sock_leg = open_blocking_udp(&pleg);
+    ASSERT_NE(sock_leg, ASH_INVALID_SOCK);
+    ash_rdv1_msg_t ok_leg;
+    send_reg(sock_leg, "wol-legacy", "192.168.10.99:44100", ASH_HF_DTLS_READY, &ok_leg);
+    EXPECT_EQ((uint32_t)(ok_leg.host_flags & ASH_SRVF_WOL), 0u);
+
+    uint8_t tok_b[ASH_WOL_TOK_LEN], ver_b[ASH_SHA256_BYTES];
+    uint8_t tok_d[ASH_WOL_TOK_LEN], ver_d[ASH_SHA256_BYTES];
+    for (size_t i = 0u; i < ASH_WOL_TOK_LEN; ++i) {
+        tok_b[i] = (uint8_t)(0x10u + i);
+        tok_d[i] = (uint8_t)(0x70u + i);
+    }
+    ash_sha256(tok_b, sizeof(tok_b), ver_b);
+    ash_sha256(tok_d, sizeof(tok_d), ver_d);
+
+    auto send_wol_reg = [&](ash_sock_t s, const char *name, const uint8_t *ver, uint32_t req) {
+        ash_rdv1_msg_t wr;
+        std::memset(&wr, 0, sizeof(wr));
+        wr.type        = ASH_RDV1_WOL_REG;
+        wr.req         = req;
+        wr.wol_enabled = 1u;
+        wr.wol_prefix  = 24u;
+        std::strcpy(wr.name, name);
+        std::memcpy(wr.wol_verifier, ver, ASH_WOL_VERIFIER_LEN);
+        uint8_t buf[128], rx[128];
+        size_t n = ash_rdv1_build(buf, sizeof(buf), &wr);
+        ASSERT_GT(n, 0u);
+        ASSERT_EQ((int)sendto(s, (const char *)buf, (ash_io_len_t)n, 0,
+                              (const struct sockaddr *)&srv_sa, sizeof(srv_sa)), (int)n);
+        int r = (int)recvfrom(s, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr);
+        ASSERT_GT(r, 0);
+        ash_rdv1_msg_t ok;
+        ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &ok));
+        EXPECT_EQ(ok.type, ASH_RDV1_WOL_REG_OK);
+        EXPECT_EQ(ok.req, req);
+    };
+    send_wol_reg(sock_b, "wol-b", ver_b, 1u);
+    send_wol_reg(sock_d, "wol-d", ver_d, 2u);
+
+    /* 2. Keep A & C online across B and D's 1 s TTL expiration */
+    for (int round = 0; round < 3; ++round) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(450));
+        send_reg(sock_a, "wol-a", "192.168.10.12:44100", ASH_HF_DTLS_READY | ASH_HF_WOL_OK, &ok_a);
+        send_reg(sock_c, "wol-c", "192.168.20.9:44100",  ASH_HF_DTLS_READY | ASH_HF_WOL_OK, &ok_c);
+    }
+
+    const uint8_t mac_b[6] = { 0x00u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u };
+    auto send_wol_req = [&](const char *name, const uint8_t ip4[4], const uint8_t tok[ASH_WOL_TOK_LEN],
+                            uint32_t req, ash_rdv1_msg_t *out_ack) {
+        ash_rdv1_msg_t rq;
+        std::memset(&rq, 0, sizeof(rq));
+        rq.type       = ASH_RDV1_WOL_REQ;
+        rq.req        = req;
+        rq.wol_prefix = 24u;
+        std::strcpy(rq.name, name);
+        std::memcpy(rq.wol_mac, mac_b, 6u);
+        std::memcpy(rq.wol_ip, ip4, 4u);
+        std::memcpy(rq.wol_tok, tok, ASH_WOL_TOK_LEN);
+        uint8_t buf[128], rx[128];
+        size_t n = ash_rdv1_build(buf, sizeof(buf), &rq);
+        ASSERT_GT(n, 0u);
+        ASSERT_EQ((int)sendto(sock_cli, (const char *)buf, (ash_io_len_t)n, 0,
+                              (const struct sockaddr *)&srv_sa, sizeof(srv_sa)), (int)n);
+        int r = (int)recvfrom(sock_cli, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr);
+        ASSERT_GT(r, 0);
+        ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, out_ack));
+        EXPECT_EQ(out_ack->type, ASH_RDV1_WOL_ACK);
+        EXPECT_EQ(out_ack->req, req);
+    };
+
+    const uint8_t ip_forged[4] = { 192u, 168u, 20u, 50u };
+    const uint8_t ip_real[4]   = { 192u, 168u, 10u, 50u };
+    const uint8_t ip_d[4]      = { 10u,  88u,  0u,  50u };
+    ash_rdv1_msg_t ack;
+
+    /* (i) Valid token but forged other subnet 192.168.20.50 -> rejected vs B's cand[], C receives nothing */
+    send_wol_req("wol-b", ip_forged, tok_b, 10u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_DISABLED_OR_UNAUTH);
+    EXPECT_EQ(ack.wol_relayed, 0u);
+
+    /* (ii) Wrong wol_tok -> rejected */
+    uint8_t bad_tok[ASH_WOL_TOK_LEN];
+    std::memcpy(bad_tok, tok_b, sizeof(bad_tok));
+    bad_tok[0] ^= 0xFFu;
+    send_wol_req("wol-b", ip_real, bad_tok, 11u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_DISABLED_OR_UNAUTH);
+    EXPECT_EQ(ack.wol_relayed, 0u);
+
+    /* (iii) Valid token + matching 192.168.10.50/24 -> dispatches WOL_PUSH ONLY to A */
+    send_wol_req("wol-b", ip_real, tok_b, 12u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_DISPATCHED);
+    EXPECT_EQ(ack.wol_relayed, 1u);
+
+    uint8_t push_rx[64];
+    int pr = (int)recvfrom(sock_a, (char *)push_rx, (ash_io_len_t)sizeof(push_rx), 0, nullptr, nullptr);
+    ASSERT_EQ(pr, 17);
+    ash_rdv1_msg_t push;
+    ASSERT_TRUE(ash_rdv1_parse(push_rx, (size_t)pr, &push));
+    EXPECT_EQ(push.type, ASH_RDV1_WOL_PUSH);
+    EXPECT_EQ(std::memcmp(push.wol_mac, mac_b, 6u), 0);
+    EXPECT_EQ(std::memcmp(push.wol_ip, ip_real, 4u), 0);
+    EXPECT_EQ(push.wol_prefix, 24u);
+
+    /* Verify C received zero packets (use short poll timeout) */
+#ifdef _WIN32
+    DWORD short_tv = 80;
+    setsockopt(sock_c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&short_tv, sizeof(short_tv));
+#else
+    struct timeval short_tv = { 0, 80000 };
+    setsockopt(sock_c, SOL_SOCKET, SO_RCVTIMEO, &short_tv, sizeof(short_tv));
+#endif
+    EXPECT_LT((int)recvfrom(sock_c, (char *)push_rx, (ash_io_len_t)sizeof(push_rx), 0, nullptr, nullptr), 0);
+
+    /* (iv) 2nd and 3rd dispatch succeed; 4th hits per-target 3/min rate limit */
+    send_wol_req("wol-b", ip_real, tok_b, 13u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_DISPATCHED);
+    send_wol_req("wol-b", ip_real, tok_b, 14u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_DISPATCHED);
+    send_wol_req("wol-b", ip_real, tok_b, 15u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_RATE_LIMITED);
+    EXPECT_EQ(ack.wol_relayed, 0u);
+
+    /* (v) Offline target D (10.88.0.50/24) has no same-subnet neighbor online -> ASH_WOL_NO_NEIGHBOR */
+    send_wol_req("wol-d", ip_d, tok_d, 16u, &ack);
+    EXPECT_EQ(ack.wol_status, (uint8_t)ASH_WOL_NO_NEIGHBOR);
+    EXPECT_EQ(ack.wol_relayed, 0u);
+
+    /* (vi) Repeated unauthorized WOL_REQ accumulates ip_guard strikes until source IP is blocked */
+#ifdef _WIN32
+    DWORD cli_short_tv = 80;
+    setsockopt(sock_cli, SOL_SOCKET, SO_RCVTIMEO, (const char *)&cli_short_tv, sizeof(cli_short_tv));
+#else
+    struct timeval cli_short_tv = { 0, 80000 };
+    setsockopt(sock_cli, SOL_SOCKET, SO_RCVTIMEO, &cli_short_tv, sizeof(cli_short_tv));
+#endif
+    bool blocked = false;
+    for (uint32_t k = 0u; k < (cfg.ip_max_strikes + 4u); ++k) {
+        ash_rdv1_msg_t bad_rq;
+        std::memset(&bad_rq, 0, sizeof(bad_rq));
+        bad_rq.type       = ASH_RDV1_WOL_REQ;
+        bad_rq.req        = 100u + k;
+        bad_rq.wol_prefix = 24u;
+        std::strcpy(bad_rq.name, "wol-b");
+        std::memcpy(bad_rq.wol_mac, mac_b, 6u);
+        std::memcpy(bad_rq.wol_ip, ip_real, 4u);
+        std::memcpy(bad_rq.wol_tok, bad_tok, ASH_WOL_TOK_LEN);
+        uint8_t bbuf[128], brx[128];
+        size_t bn = ash_rdv1_build(bbuf, sizeof(bbuf), &bad_rq);
+        ASSERT_GT(bn, 0u);
+        ASSERT_EQ((int)sendto(sock_cli, (const char *)bbuf, (ash_io_len_t)bn, 0,
+                              (const struct sockaddr *)&srv_sa, sizeof(srv_sa)), (int)bn);
+        int br = (int)recvfrom(sock_cli, (char *)brx, (ash_io_len_t)sizeof(brx), 0, nullptr, nullptr);
+        if (br < 0) {
+            blocked = true;
+            break;
+        }
+        ash_rdv1_msg_t back;
+        ASSERT_TRUE(ash_rdv1_parse(brx, (size_t)br, &back));
+        EXPECT_EQ(back.wol_status, (uint8_t)ASH_WOL_DISABLED_OR_UNAUTH);
+    }
+    EXPECT_TRUE(blocked);
+
+    ash_sock_close(sock_leg);
+    ash_sock_close(sock_cli);
+    ash_sock_close(sock_d);
+    ash_sock_close(sock_c);
+    ash_sock_close(sock_b);
+    ash_sock_close(sock_a);
+    ash_server_destroy(srv);
+}

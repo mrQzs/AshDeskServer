@@ -466,8 +466,9 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         return;
     }
 
-    /* 3. v1 Compatible Protocol (adp_rdv types 1..13; the requests are REG, LOOKUP, NAT_TEST and PRESENCE) */
-    if ((mtype >= (uint8_t)ASH_RDV1_REG) && (mtype <= (uint8_t)ASH_RDV1_REG_TAKEN)) {
+    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 0x20..0x24) */
+    if (((mtype >= (uint8_t)ASH_RDV1_REG) && (mtype <= (uint8_t)ASH_RDV1_REG_TAKEN)) ||
+        ((mtype >= (uint8_t)ASH_RDV1_WOL_REG) && (mtype <= (uint8_t)ASH_RDV1_WOL_PUSH))) {
         ash_rdv1_msg_t m1;
         if (!ash_rdv1_parse(pkt, len, &m1)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
@@ -544,8 +545,58 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ok1.type    = (uint8_t)ASH_RDV1_REG_OK;
             ok1.ncand   = 1u;
             ok1.cand[0] = *from;
+            if ((m1.host_flags & ASH_HF_WOL_OK) != 0u) {
+                ok1.host_flags = (uint8_t)ASH_SRVF_WOL;
+            }
             size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok1);
+            if ((ok1.host_flags != 0u) && ((rl == 0u) || (rl > len))) {
+                ok1.host_flags = 0u;
+                rl = ash_rdv1_build(rsp, sizeof(rsp), &ok1);
+            }
             send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+            return;
+        }
+        if (m1.type == (uint8_t)ASH_RDV1_WOL_REG) {
+            if (!ash_registry_on_wol_reg(&srv->registry, &m1, from, tcp_conn_id, now_us)) {
+                ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                return;
+            }
+            ash_rdv1_msg_t ok;
+            memset(&ok, 0, sizeof(ok));
+            ok.type = (uint8_t)ASH_RDV1_WOL_REG_OK;
+            ok.req  = m1.req;
+            size_t rl = ash_rdv1_build(rsp, sizeof(rsp), &ok);
+            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
+            return;
+        }
+        if (m1.type == (uint8_t)ASH_RDV1_WOL_REQ) {
+            ash_wol_peer_t peers[ASH_WOL_MAX_PEERS];
+            uint8_t peer_cnt = 0u;
+            ash_wol_status_t wst = ash_registry_handle_wol(&srv->registry, &m1, now_us, peers, &peer_cnt);
+            if (wst == ASH_WOL_DISABLED_OR_UNAUTH) {
+                ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            } else if (wst == ASH_WOL_DISPATCHED) {
+                ash_rdv1_msg_t push;
+                memset(&push, 0, sizeof(push));
+                push.type       = (uint8_t)ASH_RDV1_WOL_PUSH;
+                push.req        = m1.req;
+                push.wol_prefix = m1.wol_prefix;
+                memcpy(push.wol_mac, m1.wol_mac, ASH_WOL_MAC_LEN);
+                memcpy(push.wol_ip, m1.wol_ip, ASH_WOL_IPV4_LEN);
+                uint8_t push_buf[64];
+                size_t pl = ash_rdv1_build(push_buf, sizeof(push_buf), &push);
+                for (uint8_t i = 0u; i < peer_cnt; ++i) {
+                    send_reply(srv, udp_fd, txq, peers[i].tcp_conn_id, &peers[i].obs, push_buf, pl);
+                }
+            }
+            ash_rdv1_msg_t ack;
+            memset(&ack, 0, sizeof(ack));
+            ack.type        = (uint8_t)ASH_RDV1_WOL_ACK;
+            ack.req         = m1.req;
+            ack.wol_status  = (uint8_t)wst;
+            ack.wol_relayed = peer_cnt;
+            size_t al = ash_rdv1_build(rsp, sizeof(rsp), &ack);
+            send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, al);
             return;
         }
         /* A well-formed reply type (REG_OK, CONN, NAT_OK, ...) sent to the server: nothing to do, and not a strike */

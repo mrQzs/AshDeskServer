@@ -36,6 +36,25 @@ extern "C" {
 #define ASH_HF_ATTENDED      0x08u
 #define ASH_HF_PASSWORD      0x10u  /* AshDesk RDV_HF_PASSWORD: host accepts connection passwords (passed through untouched) */
 #define ASH_HF_TCP_PUNCH     0x20u  /* Was 0x10 until AshDesk took that bit for RDV_HF_PASSWORD; no deployed host ever set it */
+/* 0x40u reserved for AshDesk RDV_HF_CLOSED */
+#define ASH_HF_WOL_OK        0x80u  /* Host online and willing to relay LAN Wake-on-LAN magic packets */
+
+/* Server capability bits carried in ASH_RDV1_REG_OK host_flags (0xE1 trailing extension) */
+#define ASH_SRVF_WOL         0x01u  /* Server supports ASH_RDV1_WOL_REG / WOL_REQ */
+
+#define ASH_WOL_MAC_LEN      6u
+#define ASH_WOL_IPV4_LEN     4u
+#define ASH_WOL_VERIFIER_LEN 16u
+#define ASH_WOL_TOK_LEN      16u
+
+typedef enum {
+    ASH_WOL_DISPATCHED         = 0,
+    ASH_WOL_ALREADY_ONLINE     = 1,
+    ASH_WOL_DISABLED_OR_UNAUTH = 2,
+    ASH_WOL_NO_NEIGHBOR        = 3,
+    ASH_WOL_RATE_LIMITED       = 4,
+    ASH_WOL_UNKNOWN_TARGET     = 5
+} ash_wol_status_t;
 
 /* Commercial QoS / Bandwidth Tiers */
 typedef enum {
@@ -89,6 +108,12 @@ typedef enum {
      * no proof. Both replies are shorter than the REG that triggers them. */
     ASH_RDV1_REG_CHAL        = 12,
     ASH_RDV1_REG_TAKEN       = 13,
+    /* Wake-on-LAN signaling (D6-01), placed at 0x20..0x24 to avoid v2 types 0x10..0x1E. */
+    ASH_RDV1_WOL_REG         = 0x20,
+    ASH_RDV1_WOL_REG_OK      = 0x21,
+    ASH_RDV1_WOL_REQ         = 0x22,
+    ASH_RDV1_WOL_ACK         = 0x23,
+    ASH_RDV1_WOL_PUSH        = 0x24,
 
     /* v2 Production Authenticated Signaling & Cluster Control */
     ASH_MSG_COOKIE_CHALLENGE = 0x10,
@@ -132,6 +157,15 @@ typedef struct {
     uint8_t  own_pub[ASH_ED25519_PUB_LEN];
     uint8_t  own_nonce[ASH_OWN_NONCE_LEN];
     uint8_t  own_sig[ASH_ED25519_SIG_LEN];
+    /* Wake-on-LAN fields (ASH_RDV1_WOL_*) */
+    uint8_t  wol_enabled;
+    uint8_t  wol_prefix;
+    uint8_t  wol_status;
+    uint8_t  wol_relayed;
+    uint8_t  wol_mac[ASH_WOL_MAC_LEN];
+    uint8_t  wol_ip[ASH_WOL_IPV4_LEN];
+    uint8_t  wol_verifier[ASH_WOL_VERIFIER_LEN];
+    uint8_t  wol_tok[ASH_WOL_TOK_LEN];
 } ash_rdv1_msg_t;
 
 size_t ash_rdv1_build(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m);

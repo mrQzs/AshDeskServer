@@ -10,6 +10,7 @@ extern "C" {
 
 #define ASH_REG_SHARDS      64u
 #define ASH_MAX_RELAY_NODES 64u
+#define ASH_WOL_MAX_PEERS   3u
 
 typedef struct {
     uint64_t hash;             /* 0 = empty slot */
@@ -30,6 +31,11 @@ typedef struct {
     uint8_t  pubkey[ASH_ED25519_PUB_LEN];
     ash_ep_t cand[ASH_MAX_CANDS];
     char     name[ASH_MAX_NAME_LEN + 1u];
+    uint8_t  wol_enabled;
+    uint8_t  wol_prefix;
+    uint8_t  wol_req_cnt;
+    uint8_t  wol_verifier[ASH_WOL_VERIFIER_LEN];
+    uint64_t wol_win_us;
 } ash_host_entry_t;
 
 typedef struct {
@@ -145,6 +151,24 @@ void ash_registry_on_tcp_closed(ash_registry_t *reg, uint64_t tcp_conn_id);
 
 /* Incremental O(1) slice eviction of expired hosts & nodes */
 void ash_registry_sweep_step(ash_registry_t *reg, uint64_t now_us);
+
+/* Wake-on-LAN verifier registration & same-public-IP + same-subnet online neighbor selection */
+typedef struct {
+    ash_ep_t obs;
+    uint64_t tcp_conn_id;
+} ash_wol_peer_t;
+
+bool ash_registry_on_wol_reg(ash_registry_t *reg,
+                             const ash_rdv1_msg_t *m,
+                             const ash_ep_t *from,
+                             uint64_t tcp_conn_id,
+                             uint64_t now_us);
+
+ash_wol_status_t ash_registry_handle_wol(ash_registry_t *reg,
+                                         const ash_rdv1_msg_t *m,
+                                         uint64_t now_us,
+                                         ash_wol_peer_t out_peers[ASH_WOL_MAX_PEERS],
+                                         uint8_t *out_peer_count);
 
 /* Distributed Relay Node Pool management */
 void ash_registry_upsert_node(ash_registry_t *reg, const ash_msg_node_hb_t *hb, uint64_t now_us);
