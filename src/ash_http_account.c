@@ -1242,8 +1242,10 @@ static void handle_account_request(ash_http_account_t *srv,
         uint32_t epoch      = 1u;
         (void)jobj_get_u32(&doc, 0u, "cfg_key_epoch", &epoch);
 
-        ash_acc_kdf_t kdf = { 0 };
-        ash_acc_device_input_t dev = { 0 };
+        ash_acc_kdf_t kdf;
+        ash_acc_device_input_t dev;
+        memset(&kdf, 0, sizeof(kdf));
+        memset(&dev, 0, sizeof(dev));
         uint8_t verifier[ASH_ACC_VERIFIER_LEN];
         uint8_t env_buf[ASH_ACC_ENV_MAX];
         size_t env_len = 0u;
@@ -1253,17 +1255,20 @@ static void handle_account_request(ash_http_account_t *srv,
                         (ver_b64 != NULL) && ash_base64_decode_exact(ver_b64, verifier, sizeof(verifier)) &&
                         (env_b64 != NULL) && ash_http_base64_decode(env_b64, env_buf, sizeof(env_buf), &env_len) &&
                         (env_len > 0u);
-        jdoc_free(&doc);
         if (!parse_ok) {
+            jdoc_free(&doc);
             ash_secure_zero(verifier, sizeof(verifier));
             send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
             return;
         }
-        ash_acc_auth_result_t res = { 0 };
-        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_auth_result_t res;
+        ash_acc_err_detail_t detail;
+        memset(&res, 0, sizeof(res));
+        memset(&detail, 0, sizeof(detail));
         ash_acc_err_t err = ash_account_register(srv->cfg.acc_svc, client_ip, email, code, &kdf,
                                                  verifier, env_buf, (uint16_t)env_len, epoch, &dev, keep,
                                                  &res, &detail);
+        jdoc_free(&doc);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
             send_acc_error(sock, err, &detail);
@@ -1281,20 +1286,24 @@ static void handle_account_request(ash_http_account_t *srv,
         const char *email   = jobj_get_str(&doc, 0u, "email");
         const char *ver_b64 = jobj_get_str(&doc, 0u, "auth_verifier");
         bool keep           = jobj_get_bool(&doc, 0u, "keep_signed_in", true);
-        ash_acc_device_input_t dev = { 0 };
+        ash_acc_device_input_t dev;
+        memset(&dev, 0, sizeof(dev));
         uint8_t verifier[ASH_ACC_VERIFIER_LEN];
 
         bool parse_ok = extract_device(&doc, jobj_get(&doc, 0u, "device"), &dev) &&
                         (ver_b64 != NULL) && ash_base64_decode_exact(ver_b64, verifier, sizeof(verifier));
-        jdoc_free(&doc);
         if (!parse_ok) {
+            jdoc_free(&doc);
             ash_secure_zero(verifier, sizeof(verifier));
             send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
             return;
         }
-        ash_acc_auth_result_t res = { 0 };
-        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_auth_result_t res;
+        ash_acc_err_detail_t detail;
+        memset(&res, 0, sizeof(res));
+        memset(&detail, 0, sizeof(detail));
         ash_acc_err_t err = ash_account_login(srv->cfg.acc_svc, client_ip, email, verifier, &dev, keep, &res, &detail);
+        jdoc_free(&doc);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
             send_acc_error(sock, err, &detail);
@@ -1361,8 +1370,10 @@ static void handle_account_request(ash_http_account_t *srv,
         bool replaces       = jobj_get_bool(&doc, 0u, "replaces_cfg_key", true);
         bool keep           = jobj_get_bool(&doc, 0u, "keep_signed_in", true);
 
-        ash_acc_kdf_t kdf = { 0 };
-        ash_acc_device_input_t dev = { 0 };
+        ash_acc_kdf_t kdf;
+        ash_acc_device_input_t dev;
+        memset(&kdf, 0, sizeof(kdf));
+        memset(&dev, 0, sizeof(dev));
         uint8_t verifier[ASH_ACC_VERIFIER_LEN];
         uint8_t env_buf[ASH_ACC_ENV_MAX];
         size_t env_len = 0u;
@@ -1372,17 +1383,20 @@ static void handle_account_request(ash_http_account_t *srv,
                         (ver_b64 != NULL) && ash_base64_decode_exact(ver_b64, verifier, sizeof(verifier)) &&
                         (env_b64 != NULL) && ash_http_base64_decode(env_b64, env_buf, sizeof(env_buf), &env_len) &&
                         (env_len > 0u);
-        jdoc_free(&doc);
         if (!parse_ok) {
+            jdoc_free(&doc);
             ash_secure_zero(verifier, sizeof(verifier));
             send_json_error(sock, 400, "Bad Request", "invalid_request", "Missing or invalid fields", NULL);
             return;
         }
-        ash_acc_auth_result_t res = { 0 };
-        ash_acc_err_detail_t detail = { 0 };
+        ash_acc_auth_result_t res;
+        ash_acc_err_detail_t detail;
+        memset(&res, 0, sizeof(res));
+        memset(&detail, 0, sizeof(detail));
         ash_acc_err_t err = ash_account_reset_commit(srv->cfg.acc_svc, client_ip, email, ticket, &kdf,
                                                      verifier, env_buf, (uint16_t)env_len, replaces, &dev, keep,
                                                      &res, &detail);
+        jdoc_free(&doc);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
             send_acc_error(sock, err, &detail);

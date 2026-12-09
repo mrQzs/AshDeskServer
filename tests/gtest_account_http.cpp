@@ -257,6 +257,10 @@ private:
                 socklen_t sl = static_cast<socklen_t>(sizeof(ss));
                 ash_sock_t c = accept(listen_fd_, reinterpret_cast<sockaddr *>(&ss), &sl);
                 if (c != ASH_INVALID_SOCK) {
+#ifdef _WIN32
+                    u_long nonblock = 0UL;
+                    (void)ioctlsocket(c, (long)FIONBIO, &nonblock);
+#endif
                     conns.emplace_back([this, c]() { handle_conn(c); });
                 }
             }
