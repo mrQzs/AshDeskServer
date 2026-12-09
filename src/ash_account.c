@@ -3101,7 +3101,7 @@ ash_acc_err_t ash_account_pull_devices(ash_account_svc_t *svc,
         return ASH_ACC_ERR_GONE;
     }
 
-    const ash_sync_dev_slot_t *matched[ASH_SYNC_DEV_MAX_ITEMS];
+    ash_sync_dev_slot_t *matched[ASH_SYNC_DEV_MAX_ITEMS];
     size_t match_cnt = 0u;
     for (uint32_t i = 0u; i < acc->dev_count; ++i) {
         if (acc->devs[i].sync_seq > since_seq) {

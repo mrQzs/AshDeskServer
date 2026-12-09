@@ -349,8 +349,15 @@ TEST(SyncDevices, TombstonePreventsResurrectionAndEvictsOnFullQuotaAfter90Days) 
                                      "m513", 1u, false, ct.data(), static_cast<uint16_t>(ct.size()), &res, &detail),
               ASH_ACC_ERR_QUOTA_EXCEEDED);
 
-    /* Advance 91 days -> 513th evicts expired tombstones and succeeds, advancing min_retained_seq */
+    /* Advance 91 days -> re-auth (1h access token expired) -> 513th evicts expired tombstones and advances min_retained_seq */
     ctx.now_ms += 91ULL * 86400ULL * 1000ULL;
+    {
+        uint8_t ver[32];
+        std::memset(ver, 0x22u, sizeof(ver));
+        const auto dA = make_dev("dev-A", "PC-A");
+        ASSERT_EQ(ash_account_login(svc, "198.51.100.3", "tomb@example.com", ver, &dA, true, &authA, &detail),
+                  ASH_ACC_OK);
+    }
     EXPECT_EQ(ash_account_put_device(svc, authA.access_token, rec513, 0ULL, false, 0ULL,
                                      "m513", 1u, false, ct.data(), static_cast<uint16_t>(ct.size()), &res, &detail),
               ASH_ACC_OK);
@@ -507,6 +514,9 @@ TEST(SyncDevices, VariableStorageBenchmark100Accounts50DevicesAndIsolation) {
                       ASH_ACC_OK);
         }
         ctx.now_ms += 91ULL * 86400ULL * 1000ULL;
+        const auto u2_dev = make_dev("dev-u", "Host");
+        ASSERT_EQ(ash_account_login(svc_reopen, "198.51.1.3", "u2@example.com", ver, &u2_dev, true, &users[2], &d),
+                  ASH_ACC_OK);
         uint8_t overflow_rec[16]{};
         ash_put_be32(overflow_rec, 88888u);
         EXPECT_EQ(ash_account_put_device(svc_reopen, users[2].access_token, overflow_rec, 0ULL, false, 0ULL,
