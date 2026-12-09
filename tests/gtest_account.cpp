@@ -1,0 +1,588 @@
+#include <gtest/gtest.h>
+
+#include "ash_account.h"
+#include "ash_common.h"
+#include "ash_crypto.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+struct TestClockAndOtp {
+    uint64_t    now_ms = 1700000000000ULL;
+    int         otp_callback_count = 0;
+    std::string last_email;
+    std::string last_code;
+    ash_acc_otp_purpose_t last_purpose = ASH_ACC_PURPOSE_REGISTER;
+};
+
+uint64_t test_now_ms_cb(void *ctx) {
+    return static_cast<const TestClockAndOtp *>(ctx)->now_ms;
+}
+
+void test_otp_issued_cb(const char *email, ash_acc_otp_purpose_t purpose, const char *code6, void *ctx) {
+    auto *st = static_cast<TestClockAndOtp *>(ctx);
+    st->otp_callback_count++;
+    st->last_email   = email ? email : "";
+    st->last_purpose = purpose;
+    st->last_code    = code6 ? code6 : "";
+}
+
+ash_acc_kdf_t make_valid_kdf(uint8_t salt_seed = 0x11u) {
+    ash_acc_kdf_t kdf{};
+    kdf.alg   = ASH_ACC_KDF_ALG_ARGON2ID;
+    kdf.m_kib = ASH_ACC_KDF_MEM_DEF_KIB;
+    kdf.t     = ASH_ACC_KDF_ITER_DEF;
+    kdf.p     = ASH_ACC_KDF_PAR_DEF;
+    std::memset(kdf.salt, salt_seed, sizeof(kdf.salt));
+    return kdf;
+}
+
+ash_acc_device_input_t make_dev(const char *id, const char *name, const char *code, const char *plat) {
+    ash_acc_device_input_t d{};
+    std::snprintf(d.device_id, sizeof(d.device_id), "%s", id);
+    std::snprintf(d.device_name, sizeof(d.device_name), "%s", name);
+    std::snprintf(d.device_code, sizeof(d.device_code), "%s", code);
+    std::snprintf(d.platform, sizeof(d.platform), "%s", plat);
+    return d;
+}
+
+std::vector<uint8_t> make_bytes(size_t n, uint8_t start_val) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0u; i < n; ++i) {
+        v[i] = static_cast<uint8_t>((start_val + i) & 0xFFu);
+    }
+    return v;
+}
+
+} // namespace
+
+TEST(AccountCrypto, Pbkdf2MatchesRfc6070Vectors) {
+    /* RFC 6070 / PBKDF2-HMAC-SHA256 verified reference vectors */
+    struct Vec {
+        const char *pw;
+        const char *salt;
+        uint32_t    iters;
+        size_t      out_len;
+        const char *hex;
+    };
+    const Vec vectors[] = {
+        {
+            "password",
+            "salt",
+            1u,
+            32u,
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        },
+        {
+            "password",
+            "salt",
+            2u,
+            32u,
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        },
+        {
+            "password",
+            "salt",
+            4096u,
+            32u,
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        },
+        {
+            "passwordPASSWORDpassword",
+            "saltSALTsaltSALTsaltSALTsaltSALTsalt",
+            4096u,
+            40u,
+            "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"
+        }
+    };
+
+    for (const auto &v : vectors) {
+        std::vector<uint8_t> out(v.out_len, 0u);
+        ash_pbkdf2_hmac_sha256(v.pw, std::strlen(v.pw),
+                               v.salt, std::strlen(v.salt),
+                               v.iters, out.data(), out.size());
+        char got_hex[128]{};
+        ash_hex_encode(out.data(), out.size(), got_hex);
+        EXPECT_STREQ(got_hex, v.hex);
+    }
+
+    /* Defensive boundary calls (0 iterations / 0 length) must not crash or touch output */
+    uint8_t sentinel[4] = { 0xAAu, 0xBBu, 0xCCu, 0xDDu };
+    ash_pbkdf2_hmac_sha256("pw", 2u, "salt", 4u, 0u, sentinel, sizeof(sentinel));
+    EXPECT_EQ(sentinel[0], 0xAAu);
+}
+
+TEST(AccountOtp, SixtySecondCooldownTenMinuteExpiryAndFiveTriesLimit) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.1", "Alice@Example.COM",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(cooldown, 60u);
+    EXPECT_EQ(ttl, 600u);
+    ASSERT_EQ(clock.otp_callback_count, 1);
+    const std::string code1 = clock.last_code;
+
+    /* 60s cooldown blocks immediate resend */
+    clock.now_ms += 30000ULL;
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.2", "alice@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_ERR_RATE_LIMITED);
+    EXPECT_GT(detail.retry_after_sec, 0u);
+    EXPECT_EQ(clock.otp_callback_count, 1);
+
+    /* 5 wrong guesses return remaining_attempts 4, 3, 2, 1 and then invalidate even the real code */
+    const ash_acc_kdf_t kdf = make_valid_kdf();
+    uint8_t verifier[ASH_ACC_VERIFIER_LEN];
+    std::memset(verifier, 0x22u, sizeof(verifier));
+    const uint8_t env[16] = { 1u, 2u, 3u, 4u };
+    const ash_acc_device_input_t dev = make_dev("dev-a", "Workstation", "123456789", "windows");
+    ash_acc_auth_result_t auth{};
+
+    const char *wrong_code = (code1 == "000000") ? "000001" : "000000";
+    for (int32_t expect_rem = 4; expect_rem >= 1; --expect_rem) {
+        EXPECT_EQ(ash_account_register(svc, "198.51.100.1", "alice@example.com", wrong_code,
+                                       &kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+                  ASH_ACC_ERR_OTP_INVALID);
+        EXPECT_EQ(detail.remaining_attempts, expect_rem);
+    }
+    EXPECT_EQ(ash_account_register(svc, "198.51.100.1", "alice@example.com", wrong_code,
+                                   &kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_OTP_EXPIRED);
+    /* Even submitting the previously valid code after 5 strikes fails */
+    EXPECT_EQ(ash_account_register(svc, "198.51.100.1", "alice@example.com", code1.c_str(),
+                                   &kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_OTP_EXPIRED);
+
+    /* Advance past 60s cooldown, resend, then verify 10-minute (600s) expiry */
+    clock.now_ms += 31000ULL;
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.1", "alice@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    ASSERT_EQ(clock.otp_callback_count, 2);
+    const std::string code2 = clock.last_code;
+
+    clock.now_ms += ASH_ACC_OTP_TTL_MS + 1000ULL;
+    EXPECT_EQ(ash_account_register(svc, "198.51.100.1", "alice@example.com", code2.c_str(),
+                                   &kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_OTP_EXPIRED);
+
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, PreloginFakeSaltAndSendCodeDoNotLeakExistence) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    /* Unregistered email prelogin returns deterministic 16B salt and safe KDF params */
+    ash_acc_kdf_t p1{}, p2{};
+    ash_acc_err_detail_t detail{};
+    EXPECT_EQ(ash_account_prelogin(svc, "ghost@example.com", &p1, &detail), ASH_ACC_OK);
+    EXPECT_EQ(ash_account_prelogin(svc, "GHOST@example.com", &p2, &detail), ASH_ACC_OK);
+    EXPECT_TRUE(ash_account_validate_kdf(&p1));
+    EXPECT_EQ(std::memcmp(p1.salt, p2.salt, ASH_ACC_KDF_SALT_LEN), 0);
+    EXPECT_EQ(p1.m_kib, p2.m_kib);
+    EXPECT_EQ(p1.t, p2.t);
+    EXPECT_EQ(p1.p, p2.p);
+
+    /* Unregistered email reset_password send-code silently returns OK without calling SMTP/OTP hook */
+    uint32_t cooldown = 0u, ttl = 0u;
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.10", "ghost@example.com",
+                                    ASH_ACC_PURPOSE_RESET_PASSWORD, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(cooldown, 60u);
+    EXPECT_EQ(clock.otp_callback_count, 0);
+
+    /* Register a real user */
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.11", "real@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    ASSERT_EQ(clock.otp_callback_count, 1);
+
+    ash_acc_kdf_t bad_kdf = make_valid_kdf();
+    bad_kdf.m_kib = 4096u; /* Below ASH_ACC_KDF_MEM_MIN_KIB (16384) */
+    uint8_t verifier[ASH_ACC_VERIFIER_LEN];
+    std::memset(verifier, 0x33u, sizeof(verifier));
+    const uint8_t env[16] = { 9u, 8u, 7u };
+    const ash_acc_device_input_t dev = make_dev("dev-real", "MacBook", "987654321", "macos");
+    ash_acc_auth_result_t auth{};
+    EXPECT_EQ(ash_account_register(svc, "198.51.100.11", "real@example.com", clock.last_code.c_str(),
+                                   &bad_kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_INVALID_KDF);
+
+    /* Valid registration */
+    const ash_acc_kdf_t good_kdf = make_valid_kdf(0x44u);
+    EXPECT_EQ(ash_account_register(svc, "198.51.100.11", "real@example.com", clock.last_code.c_str(),
+                                   &good_kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+
+    /* Anti-enum: already-registered email send-code(register) returns 200 without sending email */
+    clock.now_ms += 65000ULL;
+    const int before_cb = clock.otp_callback_count;
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.12", "real@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(clock.otp_callback_count, before_cb);
+
+    /* CR/LF in email must be rejected */
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.12", "bad@example.com\r\nBcc: x@y.z",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_ERR_INVALID_EMAIL);
+
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAuth, ChangePasswordRequiresOldVerifierAndBlankResetBumpsEpochAndWipesCfgSlots) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.20", "user@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+
+    const ash_acc_kdf_t kdf1 = make_valid_kdf(0x10u);
+    uint8_t ver1[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver1, 0x51u, sizeof(ver1));
+    const uint8_t env1[24] = { 0xAAu, 0xBBu, 0xCCu };
+    const ash_acc_device_input_t devA = make_dev("dev-A", "Desktop-A", "111222333", "windows");
+    const ash_acc_device_input_t devB = make_dev("dev-B", "Laptop-B", "444555666", "macos");
+    const ash_acc_device_input_t devC = make_dev("dev-C", "Blank-C", "777888999", "linux");
+
+    ash_acc_auth_result_t authA{}, authB{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.20", "user@example.com", clock.last_code.c_str(),
+                                   &kdf1, ver1, env1, sizeof(env1), 1u, &devA, true, &authA, &detail),
+              ASH_ACC_OK);
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.21", "user@example.com", ver1, &devB, true, &authB, &detail),
+              ASH_ACC_OK);
+
+    /* Seed variable-length sync slots across devices, basic/advanced settings, and secrets */
+    const uint8_t rec_id[16] = { 1, 2, 3, 4 };
+    const uint8_t sec_id[16] = { 9, 8, 7, 6 };
+    const auto ct_dev = make_bytes(64u, 0x30u);
+    const auto ct_basic = make_bytes(128u, 0x40u);
+    const auto ct_adv = make_bytes(256u, 0x50u);
+    const auto ct_sec = make_bytes(96u, 0x60u);
+    ASSERT_EQ(ash_account_sync_seed_dev(svc, authA.access_token, rec_id, ct_dev.data(),
+                                        static_cast<uint16_t>(ct_dev.size()), nullptr, nullptr),
+              ASH_ACC_OK);
+    ASSERT_EQ(ash_account_sync_seed_cfg(svc, authA.access_token, false, ct_basic.data(),
+                                        static_cast<uint32_t>(ct_basic.size()), nullptr),
+              ASH_ACC_OK);
+    ASSERT_EQ(ash_account_sync_seed_cfg(svc, authA.access_token, true, ct_adv.data(),
+                                        static_cast<uint32_t>(ct_adv.size()), nullptr),
+              ASH_ACC_OK);
+    ASSERT_EQ(ash_account_sync_seed_sec(svc, authA.access_token, sec_id, ct_sec.data(),
+                                        static_cast<uint16_t>(ct_sec.size()), nullptr, nullptr),
+              ASH_ACC_OK);
+
+    /* 1) Wrong auth_verifier_old returns 401 current_password_wrong and leaves devB valid */
+    uint8_t wrong_ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(wrong_ver, 0x99u, sizeof(wrong_ver));
+    uint8_t ver2[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver2, 0x52u, sizeof(ver2));
+    const ash_acc_kdf_t kdf2 = make_valid_kdf(0x20u);
+    const uint8_t env2[24] = { 0xDDu, 0xEEu, 0xFFu };
+    uint32_t out_epoch = 0u;
+
+    EXPECT_EQ(ash_account_change_password(svc, "198.51.100.20", authA.access_token,
+                                          wrong_ver, &kdf2, ver2, env2, sizeof(env2), &out_epoch, &detail),
+              ASH_ACC_ERR_CURRENT_PASSWORD_WRONG);
+    EXPECT_EQ(ash_account_authenticate(svc, authB.access_token, nullptr, nullptr, &detail), ASH_ACC_OK);
+
+    /* 2) Correct auth_verifier_old keeps cfg_key_epoch=1, keeps devA valid, revokes devB */
+    EXPECT_EQ(ash_account_change_password(svc, "198.51.100.20", authA.access_token,
+                                          ver1, &kdf2, ver2, env2, sizeof(env2), &out_epoch, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(out_epoch, 1u);
+    EXPECT_EQ(ash_account_authenticate(svc, authA.access_token, nullptr, nullptr, &detail), ASH_ACC_OK);
+    EXPECT_EQ(ash_account_authenticate(svc, authB.access_token, nullptr, nullptr, &detail), ASH_ACC_ERR_SESSION_REVOKED);
+
+    /* 3) Blank-device reset-password/commit bumps cfg_key_epoch 1 -> 2, wipes K_cfg slots, keeps secrets */
+    clock.now_ms += 65000ULL;
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.22", "user@example.com",
+                                    ASH_ACC_PURPOSE_RESET_PASSWORD, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    char ticket[ASH_ACC_TOKEN_STR_MAX]{};
+    ASSERT_EQ(ash_account_reset_verify(svc, "198.51.100.22", "user@example.com",
+                                       clock.last_code.c_str(), ticket, &detail),
+              ASH_ACC_OK);
+
+    uint8_t ver3[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver3, 0x53u, sizeof(ver3));
+    const ash_acc_kdf_t kdf3 = make_valid_kdf(0x30u);
+    const uint8_t env3[24] = { 0x11u, 0x22u, 0x33u };
+    ash_acc_auth_result_t authC{};
+    ASSERT_EQ(ash_account_reset_commit(svc, "198.51.100.22", "user@example.com", ticket,
+                                       &kdf3, ver3, env3, sizeof(env3), true, &devC, true, &authC, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(authC.cfg_key_epoch, 2u);
+    EXPECT_EQ(ash_account_authenticate(svc, authA.access_token, nullptr, nullptr, &detail), ASH_ACC_ERR_SESSION_REVOKED);
+    EXPECT_EQ(ash_account_authenticate(svc, authC.access_token, nullptr, nullptr, &detail), ASH_ACC_OK);
+
+    uint16_t got16 = 0u;
+    uint32_t got32 = 0u;
+    EXPECT_EQ(ash_account_sync_get_dev(svc, authC.access_token, rec_id, nullptr, 0u, &got16, nullptr),
+              ASH_ACC_ERR_NOT_FOUND);
+    EXPECT_EQ(ash_account_sync_get_cfg(svc, authC.access_token, false, nullptr, 0u, &got32, nullptr),
+              ASH_ACC_ERR_NOT_FOUND);
+    EXPECT_EQ(ash_account_sync_get_cfg(svc, authC.access_token, true, nullptr, 0u, &got32, nullptr),
+              ASH_ACC_ERR_NOT_FOUND);
+
+    std::vector<uint8_t> sec_out(ct_sec.size());
+    uint32_t sec_epoch = 0u;
+    ASSERT_EQ(ash_account_sync_get_sec(svc, authC.access_token, sec_id, sec_out.data(),
+                                       static_cast<uint16_t>(sec_out.size()), &got16, &sec_epoch),
+              ASH_ACC_OK);
+    EXPECT_EQ(got16, ct_sec.size());
+    EXPECT_EQ(sec_out, ct_sec);
+
+    ash_account_destroy(svc);
+}
+
+TEST(AccountDevices, ListsDevicesForbidsSelfRemoveAndRevokesTargetDevice) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.30", "devs@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_kdf_t kdf = make_valid_kdf();
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    const uint8_t env[12] = { 1, 2, 3 };
+    const ash_acc_device_input_t devA = make_dev("dev-1", "PC-1", "100200300", "windows");
+    const ash_acc_device_input_t devB = make_dev("dev-2", "Mac-2", "200300400", "macos");
+
+    ash_acc_auth_result_t authA{}, authB{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.30", "devs@example.com", clock.last_code.c_str(),
+                                   &kdf, ver, env, sizeof(env), 1u, &devA, true, &authA, &detail),
+              ASH_ACC_OK);
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.31", "devs@example.com", ver, &devB, true, &authB, &detail),
+              ASH_ACC_OK);
+
+    ash_acc_device_info_t list[8]{};
+    size_t cnt = 0u;
+    ASSERT_EQ(ash_account_list_devices(svc, authA.access_token, list, 8u, &cnt, &detail), ASH_ACC_OK);
+    ASSERT_EQ(cnt, 2u);
+    EXPECT_TRUE(list[0].is_current || list[1].is_current);
+
+    EXPECT_EQ(ash_account_remove_device(svc, authA.access_token, "dev-1", &detail),
+              ASH_ACC_ERR_CANNOT_REMOVE_CURRENT_DEVICE);
+    EXPECT_EQ(ash_account_remove_device(svc, authA.access_token, "dev-2", &detail), ASH_ACC_OK);
+    EXPECT_EQ(ash_account_authenticate(svc, authB.access_token, nullptr, nullptr, &detail),
+              ASH_ACC_ERR_DEVICE_REVOKED);
+
+    /* Masking check */
+    char masked[64]{};
+    ash_account_mask_email("alex@example.com", masked, sizeof(masked));
+    EXPECT_STREQ(masked, "al***@example.com");
+
+    ash_account_destroy(svc);
+
+    /* 32-device cap: reject 33rd active device, evict >90d idle device */
+    TestClockAndOtp clock32;
+    ash_account_cfg_t cfg32{};
+    ash_account_cfg_defaults(&cfg32);
+    cfg32.pbkdf2_iters           = 1000u; /* fast KDF for 33-login cap check */
+    cfg32.allow_otp_without_smtp = true;
+    cfg32.on_otp_issued          = test_otp_issued_cb;
+    cfg32.now_ms_fn              = test_now_ms_cb;
+    cfg32.user_ctx               = &clock32;
+    ash_account_svc_t *svc32 = ash_account_create(&cfg32);
+    ASSERT_NE(svc32, nullptr);
+
+    ASSERT_EQ(ash_account_send_code(svc32, "198.51.100.50", "cap32@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_device_input_t d0 = make_dev("cap-0", "D0", "100000000", "windows");
+    ash_acc_auth_result_t a0{};
+    ASSERT_EQ(ash_account_register(svc32, "198.51.100.50", "cap32@example.com", clock32.last_code.c_str(),
+                                   &kdf, ver, env, sizeof(env), 1u, &d0, true, &a0, &detail),
+              ASH_ACC_OK);
+    clock32.now_ms += ASH_ACC_DEV_IDLE_EVICT_MS + 10000ULL;
+    for (int i = 1; i < 32; ++i) {
+        char id_buf[32]{};
+        char ip_buf[32]{};
+        std::snprintf(id_buf, sizeof(id_buf), "cap-%d", i);
+        std::snprintf(ip_buf, sizeof(ip_buf), "198.51.101.%d", i + 1);
+        const ash_acc_device_input_t di = make_dev(id_buf, id_buf, "100000001", "linux");
+        ash_acc_auth_result_t ai{};
+        ASSERT_EQ(ash_account_login(svc32, ip_buf, "cap32@example.com", ver, &di, true, &ai, &detail),
+                  ASH_ACC_OK);
+    }
+    /* cap-0 is >90d idle so cap-32 evicts cap-0 */
+    const ash_acc_device_input_t d32 = make_dev("cap-32", "D32", "100000032", "macos");
+    ash_acc_auth_result_t a32{};
+    EXPECT_EQ(ash_account_login(svc32, "198.51.102.1", "cap32@example.com", ver, &d32, true, &a32, &detail),
+              ASH_ACC_OK);
+    /* Now all 32 slots (cap-1..cap-32) are active at current now_ms -> cap-33 rejected */
+    const ash_acc_device_input_t d33 = make_dev("cap-33", "D33", "100000033", "macos");
+    EXPECT_EQ(ash_account_login(svc32, "198.51.102.2", "cap32@example.com", ver, &d33, true, &a32, &detail),
+              ASH_ACC_ERR_TOO_MANY_DEVICES);
+    ash_account_destroy(svc32);
+}
+
+TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCorruptTail) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_v1.db";
+    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_v1.db.tmp";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    fs::remove(tmp_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    const ash_acc_kdf_t kdf = make_valid_kdf(0x77u);
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x88u, sizeof(ver));
+    const uint8_t env[32] = { 0x12u, 0x34u, 0x56u, 0x78u };
+    const ash_acc_device_input_t dev = make_dev("dev-persist", "Studio", "999888777", "linux");
+    const uint8_t rec_id[16] = { 0xAAu, 0xBBu };
+    const uint8_t sec_id[16] = { 0xCCu, 0xDDu };
+    const auto ct_dev = make_bytes(310u, 0x11u);
+    const auto ct_adv = make_bytes(1200u, 0x22u);
+    const auto ct_sec = make_bytes(512u, 0x33u);
+
+    ash_acc_auth_result_t saved_auth{};
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+
+        uint32_t cooldown = 0u, ttl = 0u;
+        ash_acc_err_detail_t detail{};
+        ASSERT_EQ(ash_account_send_code(svc, "198.51.100.40", "persist@example.com",
+                                        ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+                  ASH_ACC_OK);
+        ASSERT_EQ(ash_account_register(svc, "198.51.100.40", "persist@example.com",
+                                       clock.last_code.c_str(), &kdf, ver, env, sizeof(env), 1u,
+                                       &dev, true, &saved_auth, &detail),
+                  ASH_ACC_OK);
+
+        ASSERT_EQ(ash_account_sync_seed_dev(svc, saved_auth.access_token, rec_id, ct_dev.data(),
+                                            static_cast<uint16_t>(ct_dev.size()), nullptr, nullptr),
+                  ASH_ACC_OK);
+        ASSERT_EQ(ash_account_sync_seed_cfg(svc, saved_auth.access_token, true, ct_adv.data(),
+                                            static_cast<uint32_t>(ct_adv.size()), nullptr),
+                  ASH_ACC_OK);
+        ASSERT_EQ(ash_account_sync_seed_sec(svc, saved_auth.access_token, sec_id, ct_sec.data(),
+                                            static_cast<uint16_t>(ct_sec.size()), nullptr, nullptr),
+                  ASH_ACC_OK);
+
+        /* Advance >= 1s and tick to exercise coalesced sync flush */
+        clock.now_ms += 1500ULL;
+        ash_account_tick(svc);
+        ash_account_destroy(svc);
+    }
+
+    EXPECT_TRUE(fs::exists(db_file));
+    EXPECT_FALSE(fs::exists(tmp_file));
+
+    /* Reopen and verify complete recovery */
+    {
+        ash_account_svc_t *svc2 = ash_account_create(&cfg);
+        ASSERT_NE(svc2, nullptr);
+
+        ash_acc_kdf_t got_kdf{};
+        ash_acc_err_detail_t detail{};
+        ASSERT_EQ(ash_account_prelogin(svc2, "persist@example.com", &got_kdf, &detail), ASH_ACC_OK);
+        EXPECT_EQ(std::memcmp(got_kdf.salt, kdf.salt, ASH_ACC_KDF_SALT_LEN), 0);
+        EXPECT_EQ(ash_account_authenticate(svc2, saved_auth.access_token, nullptr, nullptr, &detail), ASH_ACC_OK);
+
+        std::vector<uint8_t> out_dev(ct_dev.size());
+        uint16_t len16 = 0u;
+        uint32_t epoch = 0u;
+        ASSERT_EQ(ash_account_sync_get_dev(svc2, saved_auth.access_token, rec_id, out_dev.data(),
+                                           static_cast<uint16_t>(out_dev.size()), &len16, &epoch),
+                  ASH_ACC_OK);
+        EXPECT_EQ(out_dev, ct_dev);
+        EXPECT_EQ(epoch, 1u);
+
+        std::vector<uint8_t> out_adv(ct_adv.size());
+        uint32_t len32 = 0u;
+        ASSERT_EQ(ash_account_sync_get_cfg(svc2, saved_auth.access_token, true, out_adv.data(),
+                                           static_cast<uint32_t>(out_adv.size()), &len32, &epoch),
+                  ASH_ACC_OK);
+        EXPECT_EQ(out_adv, ct_adv);
+
+        std::vector<uint8_t> out_sec(ct_sec.size());
+        ASSERT_EQ(ash_account_sync_get_sec(svc2, saved_auth.access_token, sec_id, out_sec.data(),
+                                           static_cast<uint16_t>(out_sec.size()), &len16, &epoch),
+                  ASH_ACC_OK);
+        EXPECT_EQ(out_sec, ct_sec);
+
+        ash_account_destroy(svc2);
+    }
+
+    /* Tamper 1 byte near tail -> must fail closed returning nullptr */
+    {
+        std::fstream fs_corrupt(db_file, std::ios::binary | std::ios::in | std::ios::out);
+        ASSERT_TRUE(fs_corrupt.is_open());
+        fs_corrupt.seekg(-10, std::ios::end);
+        char b = 0;
+        fs_corrupt.read(&b, 1);
+        b = static_cast<char>(static_cast<uint8_t>(b) ^ 0x55u);
+        fs_corrupt.seekp(-10, std::ios::end);
+        fs_corrupt.write(&b, 1);
+        fs_corrupt.close();
+
+        ash_account_svc_t *svc_bad = ash_account_create(&cfg);
+        EXPECT_EQ(svc_bad, nullptr);
+    }
+
+    fs::remove(db_file, ec);
+}

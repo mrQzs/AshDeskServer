@@ -1,6 +1,7 @@
 #ifndef ASH_SERVER_H
 #define ASH_SERVER_H
 
+#include "ash_account.h"
 #include "ash_common.h"
 #include "ash_ratelimit.h"
 #include "ash_registry.h"
@@ -73,6 +74,22 @@ typedef struct {
     bool                has_server_key;
     bool                require_server_key;
     uint8_t             server_seed[32];
+
+    /* Account & Blind-Sync HTTP Service (UI-5.3) */
+    uint16_t            account_port;         /* 0 = disabled, 65535 = ephemeral auto port */
+    const char         *account_bind_ip;      /* Default "127.0.0.1" */
+    const char         *account_db_path;      /* Default "accounts.db" when account_port != 0 */
+    const char         *smtp_server;          /* "<IP:Port>" for verification email delivery */
+    const char         *smtp_from;            /* Sender email address */
+    const char         *smtp_user;            /* Optional SMTP AUTH PLAIN username */
+    const char         *smtp_pass;            /* Optional SMTP AUTH PLAIN password */
+    const char         *terms_url;            /* Optional Terms URL for /api/v1/account/meta */
+    const char         *privacy_url;          /* Optional Privacy URL for /api/v1/account/meta */
+    uint32_t            account_pbkdf2_iters; /* 0 = default 100000 */
+    bool                account_allow_otp_without_smtp;
+    bool                account_trust_loopback_proxy;
+    ash_acc_otp_cb_fn   account_on_otp_cb;
+    void               *account_on_otp_ctx;
 } ash_server_cfg_t;
 
 typedef struct ash_server_s ash_server_t;
@@ -89,6 +106,7 @@ uint16_t ash_server_probe_port(const ash_server_t *srv);
 uint16_t ash_server_tcp_port(const ash_server_t *srv);
 uint16_t ash_server_ws_port(const ash_server_t *srv);
 uint16_t ash_server_metrics_port(const ash_server_t *srv);
+uint16_t ash_server_account_port(const ash_server_t *srv);
 size_t   ash_server_allocated_bytes(const ash_server_t *srv);
 size_t   ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap);
 bool     ash_server_get_pubkey(const ash_server_t *srv, uint8_t out_pub[ASH_ED25519_PUB_LEN]);

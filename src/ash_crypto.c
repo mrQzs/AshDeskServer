@@ -300,6 +300,53 @@ void ash_hmac_sha256(const void *key, size_t key_len,
     ash_hmac_sha256_final(&ctx, out);
 }
 
+void ash_pbkdf2_hmac_sha256(const void *pw, size_t pw_len,
+                            const void *salt, size_t salt_len,
+                            uint32_t iterations,
+                            uint8_t *out, size_t out_len) {
+    if ((out == NULL) || (out_len == 0u) || (iterations == 0u)) return;
+
+    ash_hmac_sha256_ctx base_ctx;
+    ash_hmac_sha256_init(&base_ctx, pw, pw_len);
+
+    uint32_t block_idx = 1u;
+    size_t offset = 0u;
+    while (offset < out_len) {
+        uint8_t u[ASH_SHA256_BYTES];
+        uint8_t t[ASH_SHA256_BYTES];
+        uint8_t idx_be[4];
+        ash_put_be32(idx_be, block_idx);
+
+        ash_hmac_sha256_ctx ctx = base_ctx;
+        if ((salt != NULL) && (salt_len > 0u)) {
+            ash_hmac_sha256_update(&ctx, salt, salt_len);
+        }
+        ash_hmac_sha256_update(&ctx, idx_be, sizeof(idx_be));
+        ash_hmac_sha256_final(&ctx, u);
+        memcpy(t, u, sizeof(t));
+
+        for (uint32_t it = 1u; it < iterations; ++it) {
+            ctx = base_ctx;
+            ash_hmac_sha256_update(&ctx, u, sizeof(u));
+            ash_hmac_sha256_final(&ctx, u);
+            for (size_t j = 0u; j < sizeof(t); ++j) {
+                t[j] ^= u[j];
+            }
+        }
+
+        size_t take = out_len - offset;
+        if (take > sizeof(t)) take = sizeof(t);
+        memcpy(out + offset, t, take);
+        offset += take;
+        ++block_idx;
+
+        ash_secure_zero(u, sizeof(u));
+        ash_secure_zero(t, sizeof(t));
+    }
+
+    ash_secure_zero(&base_ctx, sizeof(base_ctx));
+}
+
 /* ---------------- SHA-512 ---------------- */
 static inline uint64_t rotr64(uint64_t x, unsigned n) {
     return (x >> n) | (x << (64u - n));
