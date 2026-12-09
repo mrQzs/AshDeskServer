@@ -207,8 +207,8 @@ TEST(SyncSettings, BasicAndAdvancedVariableSlotsIndependentCasAndDeviceNameLooku
 
     const auto dB = make_dev("dev-B", "Office-PC-B");
     ash_acc_auth_result_t authB{};
-    ASSERT_EQ(ash_account_login_password(svc, "198.51.100.2", "cfg1@example.com", acc_ver,
-                                         &dB, true, &authB, &detail),
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.2", "cfg1@example.com", acc_ver,
+                                &dB, true, &authB, &detail),
               ASH_ACC_OK);
 
     ash_http_account_cfg_t hcfg{};
@@ -489,10 +489,10 @@ TEST(SyncSettings, AtomicKeyRotationEnforcesDevSyncSeqRebuildsDeviceSeqAndReject
     EXPECT_EQ(json_get_str(old_dev_put.body, "error"), "epoch_mismatch");
     EXPECT_EQ(json_get_u64(old_dev_put.body, "current_cfg_epoch"), 2ULL);
 
-    /* 5. Devices incremental pull with old since_seq=1 returns 410 sync_history_pruned; since_seq=0 returns rebuilt epoch=2 records */
+    /* 5. Devices incremental pull with old since_seq=1 returns 410 cursor_expired; since_seq=0 returns rebuilt epoch=2 records */
     const HttpResp pruned = http_call(port, "GET", "/api/v1/sync/devices?since_seq=1", "", authA.access_token);
     ASSERT_EQ(pruned.status, 410);
-    EXPECT_EQ(json_get_str(pruned.body, "error"), "sync_history_pruned");
+    EXPECT_EQ(json_get_str(pruned.body, "error"), "cursor_expired");
 
     const HttpResp full_devs = http_call(port, "GET", "/api/v1/sync/devices?since_seq=0", "", authA.access_token);
     ASSERT_EQ(full_devs.status, 200);
