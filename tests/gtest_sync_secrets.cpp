@@ -657,8 +657,10 @@ TEST(SyncSecrets, RotatedItemsNewSecretIdsQuotaEvictionCursorAndAshaReload) {
                            "sec_key_epoch"),
               4ULL);
 
-    /* Advance clock 91 days: item 0 tombstone expires & 513th item now succeeds */
+    /* Advance clock 91 days -> re-auth (1h access token expired) -> item 0 tombstone expires & 513th item now succeeds */
     ctx.now_ms += 91ULL * 24ULL * 60ULL * 60ULL * 1000ULL;
+    ASSERT_EQ(ash_account_login(svc2, "198.51.100.20", "rotsec@example.com", acc_ver, &dA, true, &authA, &detail),
+              ASH_ACC_OK);
     const HttpResp r_evict = http_call(port2, "PUT", "/api/v1/sync/secrets/bb000000000000000000000000000001",
                                        "{\"base_version\":0,\"client_mutation_id\":\"q-after-evict\","
                                        "\"key_epoch\":4,\"deleted\":false,\"ciphertext_b64\":\"" +
