@@ -1099,6 +1099,7 @@ static ash_acc_ip_rl_t *get_ip_rl(ash_account_svc_t *svc, const char *client_ip,
 static ash_acc_email_rl_t *get_email_rl(ash_account_svc_t *svc, uint64_t email_hash, uint64_t now_ms) {
     ash_acc_email_rl_t *empty = NULL;
     ash_acc_email_rl_t *oldest = &svc->email_rl[0];
+    ash_acc_email_rl_t *oldest_unlocked = NULL;
     for (uint32_t i = 0u; i < ACC_EMAIL_RL_CAP; ++i) {
         ash_acc_email_rl_t *e = &svc->email_rl[i];
         if (e->used) {
@@ -1107,11 +1108,17 @@ static ash_acc_email_rl_t *get_email_rl(ash_account_svc_t *svc, uint64_t email_h
                 return e;
             }
             if (e->last_used_ms < oldest->last_used_ms) oldest = e;
+            if ((now_ms >= e->backoff_until_ms) &&
+                ((oldest_unlocked == NULL) || (e->last_used_ms < oldest_unlocked->last_used_ms))) {
+                oldest_unlocked = e;
+            }
         } else if (empty == NULL) {
             empty = e;
         }
     }
-    ash_acc_email_rl_t *slot = (empty != NULL) ? empty : oldest;
+    /* An active login backoff is only evicted when every slot holds one; otherwise flooding the table with distinct
+     * emails would wash a victim's lockout away */
+    ash_acc_email_rl_t *slot = (empty != NULL) ? empty : ((oldest_unlocked != NULL) ? oldest_unlocked : oldest);
     memset(slot, 0, sizeof(*slot));
     slot->used = true;
     slot->email_hash = email_hash;

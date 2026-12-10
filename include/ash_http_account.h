@@ -19,6 +19,7 @@ typedef struct {
     ash_account_svc_t *acc_svc;              /* Non-owning pointer; must outlive ash_http_account_t */
     const char        *terms_url;            /* Optional; defaults to "/terms" */
     const char        *privacy_url;          /* Optional; defaults to "/privacy" */
+    uint32_t           request_deadline_ms;  /* Whole-request read deadline (headers + body); 0 = 30000 */
 } ash_http_account_cfg_t;
 
 typedef struct ash_http_account_s ash_http_account_t;

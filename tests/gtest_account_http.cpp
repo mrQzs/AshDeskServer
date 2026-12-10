@@ -66,6 +66,33 @@ bool send_raw_all(ash_sock_t s, const char *p, size_t len) {
     return true;
 }
 
+/* Sends `prefix`, then one byte every 100 ms. Returns how long the server took to close the connection, or -1 if it was
+ * still open after give_up_ms. The server never answers a half-sent request, so "readable" means "closed". */
+int64_t drip_until_closed_ms(uint16_t port, const std::string &prefix, int64_t give_up_ms) {
+    ash_sock_t s = connect_loopback_tcp(port);
+    if (s == ASH_INVALID_SOCK) return -2;
+    (void)send_raw_all(s, prefix.data(), prefix.size());
+    const auto t0 = std::chrono::steady_clock::now();
+    int64_t result = -1;
+    for (;;) {
+        const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (elapsed >= give_up_ms) break;
+        fd_set rf;
+        FD_ZERO(&rf);
+        FD_SET(s, &rf);
+        timeval tv{};
+        tv.tv_usec = 100 * 1000;
+        if (select(static_cast<int>(s) + 1, &rf, nullptr, nullptr, &tv) > 0) {
+            result = elapsed;
+            break;
+        }
+        (void)send_raw_all(s, "a", 1u);
+    }
+    ash_sock_close(s);
+    return result;
+}
+
 HttpResp http_raw_exchange(uint16_t port, const std::string &raw_request) {
     HttpResp out{};
     ash_sock_t s = connect_loopback_tcp(port);
@@ -629,6 +656,63 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
                                      "X-Forwarded-For: 10.10.0.99\r\n");
     EXPECT_EQ(r_lim.status, 429);
     EXPECT_EQ(json_get_str(r_lim.body, "error"), "rate_limited");
+
+    ash_http_account_stop(http);
+    ash_account_destroy(acc_svc);
+}
+
+TEST(AccountHttpSecurityAndConcurrency, SlowDripRequestIsClosedAtTheWholeRequestDeadline) {
+    ASSERT_TRUE(ash_net_init());
+
+    ash_account_cfg_t acfg{};
+    ash_account_cfg_defaults(&acfg);
+    acfg.pbkdf2_iters           = 1000u;
+    acfg.allow_otp_without_smtp = true;
+    ash_account_svc_t *acc_svc = ash_account_create(&acfg);
+    ASSERT_NE(acc_svc, nullptr);
+
+    ash_http_account_cfg_t hcfg{};
+    ash_http_account_cfg_defaults(&hcfg);
+    hcfg.port                = 65535u;
+    hcfg.acc_svc             = acc_svc;
+    hcfg.request_deadline_ms = 1000u;
+    ash_http_account_t *http = ash_http_account_start(&hcfg);
+    ASSERT_NE(http, nullptr);
+    const uint16_t port = ash_http_account_port(http);
+
+    /* One byte per 100 ms never trips the per-recv timeout, so only a whole-request deadline can end these */
+    const auto expect_closed_at_deadline = [&](const char *what, const std::string &prefix) {
+        const int64_t closed_ms = drip_until_closed_ms(port, prefix, 4000);
+        ASSERT_NE(closed_ms, -1) << what << " drip still holds the connection after 4 s";
+        EXPECT_GE(closed_ms, 900) << what << " drip closed before the deadline";
+        EXPECT_LT(closed_ms, 2500) << what << " drip outlived the deadline";
+    };
+    expect_closed_at_deadline("header", "GET /api/v1/account/meta HTTP/1.1\r\nHost: x\r\nX-Slow: ");
+    expect_closed_at_deadline("body", "POST /api/v1/account/login HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\n");
+
+    /* A request that is merely split in two, well inside the deadline, is still served */
+    {
+        ash_sock_t s = connect_loopback_tcp(port);
+        ASSERT_NE(s, ASH_INVALID_SOCK);
+        const std::string part1 = "GET /api/v1/account/meta HTTP/1.1\r\nHost: x\r\n";
+        const std::string part2 = "Connection: close\r\n\r\n";
+        ASSERT_TRUE(send_raw_all(s, part1.data(), part1.size()));
+        ash_sleep_ms(300u);
+        ASSERT_TRUE(send_raw_all(s, part2.data(), part2.size()));
+        std::string raw;
+        char buf[1024];
+        for (;;) {
+#ifdef _WIN32
+            const int rd = recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+#else
+            const ssize_t rd = recv(s, buf, sizeof(buf), 0);
+#endif
+            if (rd <= 0) break;
+            raw.append(buf, static_cast<size_t>(rd));
+        }
+        ash_sock_close(s);
+        EXPECT_EQ(raw.compare(0u, 12u, "HTTP/1.1 200"), 0) << raw;
+    }
 
     ash_http_account_stop(http);
     ash_account_destroy(acc_svc);
