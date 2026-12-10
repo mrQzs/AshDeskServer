@@ -673,11 +673,9 @@ TEST(SyncSecrets, RotatedItemsNewSecretIdsQuotaEvictionCursorAndAshaReload) {
     fs::remove(db_file, ec);
 }
 
-/* The proof for replacing the secrets envelope is (old_sec_proof_key, HMAC(old_sec_proof_key, "envelope:"+epoch)) and the
- * key travels in the same request, so whoever saw one request (that never reached the server, or was answered 409) can
- * authorize a different envelope with it. A proof that cannot be reused for another payload needs a server challenge or a
- * payload-bound signature, i.e. a wire change on both sides (F15-5): disabled until that is decided, run with
- * --gtest_also_run_disabled_tests. */
+/* Disabled by decision (F15-5, option A): the envelope proof is a rotating bearer credential, not a challenge-response,
+ * so a request seen before it reached the server can authorize another envelope. A fix needs a wire change on both
+ * sides; run with --gtest_also_run_disabled_tests to see the replay. */
 TEST(SyncSecrets, DISABLED_ObservedEnvelopeProofCannotAuthorizeADifferentEnvelope) {
     ASSERT_TRUE(ash_net_init());
     SecCtx ctx;

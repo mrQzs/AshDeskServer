@@ -3541,6 +3541,9 @@ ash_acc_err_t ash_account_put_secrets_envelope(ash_account_svc_t *svc,
     ash_acc_err_t err = lookup_token_locked(svc, access_token, false, now_ms, &acc, &dev_idx);
     if (err == ASH_ACC_OK) {
         acc->devices[dev_idx].last_seen_ms = now_ms;
+        /* The proof is a bearer credential that rotates on every accepted PUT, not a challenge-response: the server stores
+         * only SHA256(key) and so cannot check an HMAC over a nonce. Changing that is a wire change (F15-5, option A:
+         * accepted; replay reproduced by the disabled test in gtest_sync_secrets.cpp). */
         if (acc->sec_configured) {
             if (!has_old_proof || (old_proof_key == NULL) || (proof_hmac == NULL)) {
                 err = ASH_ACC_ERR_PROOF_INVALID;
