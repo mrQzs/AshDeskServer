@@ -348,8 +348,13 @@ TEST(AccountAntiEnum, SendCodeResultIsIdenticalForRegisteredAndUnregisteredEmail
         EXPECT_EQ(d_known.retry_after_sec, d_unknown.retry_after_sec);
     }
 
-    /* Exactly one delivery attempt per purpose reached the failing SMTP: registration + one real target each. */
+    /* Delivery is attempted only for real targets: the initial registration plus one per purpose afterwards. */
     EXPECT_TRUE(wait_until([&] { return probe.entered.load() == 3; }));
+    uint64_t mail_failed = 0ULL;
+    EXPECT_TRUE(wait_until([&] {
+        ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+        return mail_failed == 2ULL;
+    }));
     ash_account_destroy(svc);
 }
 
@@ -376,6 +381,47 @@ TEST(AccountAntiEnum, SendCodeReturnsWithoutWaitingForSmtpDelivery) {
 
     probe.release = true;
     EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 1; }));
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, FullDeliveryQueueDropsAndCountsInsteadOfFailingTheRequest) {
+    SmtpProbe probe;
+    probe.hold = true;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    auto send_to = [&](int i) {
+        const std::string ip    = "198.51.100." + std::to_string(i);
+        const std::string email = "u" + std::to_string(i) + "@example.com";
+        return ash_account_send_code(svc, ip.c_str(), email.c_str(),
+                                     ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail);
+    };
+
+    /* One job is in flight (blocked), then the 64-slot queue fills; the next request is dropped, not rejected. */
+    ASSERT_EQ(send_to(1), ASH_ACC_OK);
+    ASSERT_TRUE(wait_until([&] { return probe.entered.load() == 1; }));
+    for (int i = 2; i <= 65; ++i) {
+        ASSERT_EQ(send_to(i), ASH_ACC_OK) << i;
+    }
+    EXPECT_EQ(send_to(66), ASH_ACC_OK);
+
+    uint64_t mail_failed = 0ULL;
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+    EXPECT_EQ(mail_failed, 1ULL);
+
+    probe.release = true;
+    EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 65; }));
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+    EXPECT_EQ(mail_failed, 1ULL);
     ash_account_destroy(svc);
 }
 

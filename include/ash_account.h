@@ -298,7 +298,7 @@ typedef struct {
     const char         *db_path;
     uint32_t            pbkdf2_iters;          /* 0 => ASH_ACC_PBKDF2_ITERS_DEF (100000) */
     bool                allow_otp_without_smtp; /* false in prod; true when unit testing without SMTP */
-    ash_acc_send_otp_fn send_otp_fn;           /* Invoked outside svc->mu */
+    ash_acc_send_otp_fn send_otp_fn;           /* Runs on the service's delivery thread, never on the request path; failures only count in metrics */
     ash_acc_otp_cb_fn   on_otp_issued;         /* Optional test observation hook; never called on decoy */
     ash_acc_now_ms_fn   now_ms_fn;             /* NULL => ash_wall_ms() */
     void               *user_ctx;
@@ -426,7 +426,8 @@ ash_acc_err_t ash_account_remove_device(ash_account_svc_t *svc,
 void ash_account_get_metrics(ash_account_svc_t *svc,
                              uint64_t *out_users_total,
                              uint64_t *out_auth_failures_total,
-                             uint64_t *out_rate_limited_total);
+                             uint64_t *out_rate_limited_total,
+                             uint64_t *out_mail_failed_total);
 
 size_t ash_account_memory_bytes(ash_account_svc_t *svc);
 

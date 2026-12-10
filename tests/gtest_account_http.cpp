@@ -329,6 +329,9 @@ TEST(AccountHttpEndpoints, AllTwelveRestRoutesAndMetaTermsPrivacyMetricsWorkEndT
     const HttpResp r_sc = http_call(acc_port, "POST", "/api/v1/account/send-code",
                                     "{\"email\":\"alex@example.com\",\"purpose\":\"register\"}");
     ASSERT_EQ(r_sc.status, 200);
+    for (int waited_ms = 0; (smtp.received_count() < 1) && (waited_ms < 5000); waited_ms += 10) {
+        ash_sleep_ms(10u);
+    }
     EXPECT_EQ(smtp.received_count(), 1);
     const std::string code1 = smtp.last_code();
     ASSERT_EQ(code1.size(), 6u);

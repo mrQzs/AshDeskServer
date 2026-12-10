@@ -1570,8 +1570,9 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
     uint64_t acc_users = 0ULL;
     uint64_t acc_auth_fail = 0ULL;
     uint64_t acc_rate_lim = 0ULL;
+    uint64_t acc_mail_failed = 0ULL;
     if (srv->acc_svc != NULL) {
-        ash_account_get_metrics(srv->acc_svc, &acc_users, &acc_auth_fail, &acc_rate_lim);
+        ash_account_get_metrics(srv->acc_svc, &acc_users, &acc_auth_fail, &acc_rate_lim, &acc_mail_failed);
     }
 
     int n = snprintf(buf, cap,
@@ -1613,6 +1614,8 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
         "ash_account_auth_failures_total %llu\n"
         "# TYPE ash_account_rate_limited_total counter\n"
         "ash_account_rate_limited_total %llu\n"
+        "# TYPE ash_account_mail_failed_total counter\n"
+        "ash_account_mail_failed_total %llu\n"
         "# TYPE ash_process_rss_bytes gauge\n"
         "ash_process_rss_bytes %llu\n"
         "# TYPE ash_process_cpu_seconds_total counter\n"
@@ -1634,6 +1637,7 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
         (unsigned long long)acc_users,
         (unsigned long long)acc_auth_fail,
         (unsigned long long)acc_rate_lim,
+        (unsigned long long)acc_mail_failed,
         (unsigned long long)rss,
         cpu_s
     );
