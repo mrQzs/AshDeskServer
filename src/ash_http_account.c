@@ -21,6 +21,7 @@
 #define HTTP_QUEUE_CAP        256u
 #define HTTP_MAX_HEADER_BYTES 16384u
 #define HTTP_IO_TIMEOUT_MS    10000u
+#define HTTP_REQUEST_DEADLINE_MS 30000u
 #define JSON_MAX_DEPTH        16u
 #define JSON_MAX_NODES        16384u
 
@@ -2376,20 +2377,43 @@ static void handle_account_request(ash_http_account_t *srv,
 
 /* ---------------- Connection Worker & Accept Loop ---------------- */
 
+static void set_sock_timeout_ms(ash_sock_t s, int opt, uint32_t ms) {
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    (void)setsockopt(s, SOL_SOCKET, opt, (const char *)&tv, (int)sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec  = (time_t)(ms / 1000u);
+    tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+    (void)setsockopt(s, SOL_SOCKET, opt, &tv, (socklen_t)sizeof(tv));
+#endif
+}
+
 static void set_conn_timeouts(ash_sock_t s) {
 #ifdef _WIN32
     /* Clear inherited FIONBIO from listening socket so SO_RCVTIMEO/SO_SNDTIMEO take effect */
     u_long nonblock = 0UL;
     (void)ioctlsocket(s, (long)FIONBIO, &nonblock);
-    DWORD tv = (DWORD)HTTP_IO_TIMEOUT_MS;
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof(tv));
+#endif
+    set_sock_timeout_ms(s, SO_SNDTIMEO, HTTP_IO_TIMEOUT_MS);
+}
+
+/* The per-call recv timeout alone lets a peer trickling one byte per timeout hold a worker for hours, so each recv is
+ * also capped by what is left of the whole-request deadline. Returns <= 0 once the deadline has passed. */
+static int recv_by_deadline(ash_sock_t s, char *buf, size_t len, uint64_t deadline_us) {
+    const uint64_t now_us = ash_now_us();
+    if (now_us >= deadline_us) {
+#ifndef _WIN32
+        errno = ETIMEDOUT; /* callers retry on a stale EINTR */
+#endif
+        return -1;
+    }
+    const uint64_t left_ms = ((deadline_us - now_us) + 999ULL) / 1000ULL;
+    set_sock_timeout_ms(s, SO_RCVTIMEO, (left_ms < HTTP_IO_TIMEOUT_MS) ? (uint32_t)left_ms : HTTP_IO_TIMEOUT_MS);
+#ifdef _WIN32
+    return recv(s, buf, (int)len, 0);
 #else
-    struct timeval tv;
-    tv.tv_sec  = (time_t)(HTTP_IO_TIMEOUT_MS / 1000u);
-    tv.tv_usec = (suseconds_t)((HTTP_IO_TIMEOUT_MS % 1000u) * 1000u);
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+    return (int)recv(s, buf, len, 0);
 #endif
 }
 
@@ -2409,6 +2433,7 @@ static bool parse_content_length_str(const char *s, size_t *out) {
 
 static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const ash_ep_t *peer) {
     set_conn_timeouts(sock);
+    const uint64_t deadline_us = ash_now_us() + ((uint64_t)srv->cfg.request_deadline_ms * 1000ULL);
 
     char hdr_buf[HTTP_MAX_HEADER_BYTES + 1u];
     size_t hdr_used = 0u;
@@ -2417,11 +2442,7 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
 
     while (!found_end && (hdr_used < HTTP_MAX_HEADER_BYTES)) {
         size_t space = HTTP_MAX_HEADER_BYTES - hdr_used;
-#ifdef _WIN32
-        int rd = recv(sock, hdr_buf + hdr_used, (int)space, 0);
-#else
-        ssize_t rd = recv(sock, hdr_buf + hdr_used, space, 0);
-#endif
+        int rd = recv_by_deadline(sock, hdr_buf + hdr_used, space, deadline_us);
         if (rd <= 0) {
 #ifndef _WIN32
             if ((rd < 0) && (errno == EINTR)) continue;
@@ -2600,11 +2621,7 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
         size_t got = already;
         while (got < content_len) {
             size_t rem = content_len - got;
-#ifdef _WIN32
-            int rd = recv(sock, body + got, (int)rem, 0);
-#else
-            ssize_t rd = recv(sock, body + got, rem, 0);
-#endif
+            int rd = recv_by_deadline(sock, body + got, rem, deadline_us);
             if (rd <= 0) {
 #ifndef _WIN32
                 if ((rd < 0) && (errno == EINTR)) continue;
@@ -2725,6 +2742,7 @@ ash_http_account_t *ash_http_account_start(const ash_http_account_cfg_t *cfg) {
     ash_http_account_t *srv = (ash_http_account_t *)calloc(1u, sizeof(ash_http_account_t));
     if (srv == NULL) return NULL;
     srv->cfg = *cfg;
+    if (srv->cfg.request_deadline_ms == 0u) srv->cfg.request_deadline_ms = HTTP_REQUEST_DEADLINE_MS;
     srv->listen_fd = ASH_INVALID_SOCK;
     snprintf(srv->terms_url, sizeof(srv->terms_url), "%s",
              (cfg->terms_url != NULL && cfg->terms_url[0] != '\0') ? cfg->terms_url : "/terms");
