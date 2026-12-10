@@ -657,7 +657,7 @@ static bool deserialize_cfg_slot(ash_rd_t *r, uint32_t ver, ash_sync_cfg_slot_t 
 
 static bool deserialize_snapshot(ash_account_svc_t *svc, const uint8_t *buf, size_t len) {
     const size_t min_size = 4u + 4u + 16u + 16u + 4u + ASH_SHA256_BYTES;
-    if ((buf == NULL) || (len < min_size) || (len > ASHA_MAX_DB_BYTES)) return false;
+    if ((buf == NULL) || (len < min_size) || (len > svc->cfg.max_db_bytes)) return false;
 
     uint8_t digest[ASH_SHA256_BYTES];
     size_t payload_len = len - ASH_SHA256_BYTES;
@@ -989,7 +989,7 @@ static bool load_existing_db(ash_account_svc_t *svc) {
         return false;
     }
     long fsz = ftell(f);
-    if ((fsz < 0L) || ((uint64_t)fsz > (uint64_t)ASHA_MAX_DB_BYTES)) {
+    if ((fsz < 0L) || ((uint64_t)fsz > (uint64_t)svc->cfg.max_db_bytes)) {
         fclose(f);
         return false;
     }
@@ -1457,6 +1457,7 @@ ash_account_svc_t *ash_account_create(const ash_account_cfg_t *cfg) {
     if (svc == NULL) return NULL;
 
     svc->cfg = *cfg;
+    if (svc->cfg.max_db_bytes == 0u) svc->cfg.max_db_bytes = ASHA_MAX_DB_BYTES;
     svc->pbkdf2_iters = (cfg->pbkdf2_iters != 0u) ? cfg->pbkdf2_iters : ASH_ACC_PBKDF2_ITERS_DEF;
     if ((cfg->db_path != NULL) && (cfg->db_path[0] != '\0')) {
         if (strlen(cfg->db_path) >= sizeof(svc->db_path)) {

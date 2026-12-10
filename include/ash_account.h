@@ -296,6 +296,7 @@ typedef uint64_t (*ash_acc_now_ms_fn)(void *user_ctx);
 
 typedef struct {
     const char         *db_path;
+    uint32_t            max_db_bytes;          /* Largest db file the service accepts; 0 => 256 MiB */
     uint32_t            pbkdf2_iters;          /* 0 => ASH_ACC_PBKDF2_ITERS_DEF (100000) */
     bool                allow_otp_without_smtp; /* false in prod; true when unit testing without SMTP */
     ash_acc_send_otp_fn send_otp_fn;           /* Invoked outside svc->mu */
