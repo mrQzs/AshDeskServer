@@ -648,6 +648,31 @@ TEST(WireCodec, Rfc6455WebSocketHandshakeAndMaskedFrames) {
     EXPECT_EQ(real_ip.ip[2], 113u);
     EXPECT_EQ(real_ip.ip[3], 45u);
 
+    /* The proxy appends the real client last: that hop wins over a client-supplied X-Real-IP or a forged left entry */
+    auto ws_real_ip = [](const std::string &extra, ash_ep_t *out) {
+        const std::string req =
+            "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" + extra + "\r\n";
+        char r101[256] = {};
+        return ash_ws_accept_handshake(reinterpret_cast<const uint8_t *>(req.data()), req.size(),
+                                       r101, sizeof(r101), out) == static_cast<int>(req.size());
+    };
+    ash_ep_t hop{};
+    ASSERT_TRUE(ws_real_ip("X-Forwarded-For: 7.7.7.7, 203.0.113.45\r\n", &hop));
+    EXPECT_EQ(hop.fam, 4u);
+    EXPECT_EQ(hop.ip[0], 203u);
+    EXPECT_EQ(hop.ip[3], 45u);
+    ASSERT_TRUE(ws_real_ip("X-Real-IP: 7.7.7.7\r\nX-Forwarded-For: 198.51.100.1, 203.0.113.45\r\n", &hop));
+    EXPECT_EQ(hop.ip[0], 203u);
+    EXPECT_EQ(hop.ip[3], 45u);
+    ASSERT_TRUE(ws_real_ip("X-Forwarded-For: 203.0.113.45\r\nX-Real-IP: 7.7.7.7\r\n", &hop));
+    EXPECT_EQ(hop.ip[0], 203u);
+    EXPECT_EQ(hop.ip[3], 45u);
+    ASSERT_TRUE(ws_real_ip("X-Real-IP: 203.0.113.45\r\n", &hop));
+    EXPECT_EQ(hop.ip[0], 203u);
+    ASSERT_TRUE(ws_real_ip("X-Forwarded-For: 7.7.7.7, not-an-ip\r\n", &hop));
+    EXPECT_EQ(hop.fam, 0u);
+
     /* Partial HTTP header -> 0; oversized >2048 B without end -> -1 */
     EXPECT_EQ(ash_ws_accept_handshake((const uint8_t *)ws_req, 20u, resp, sizeof(resp), nullptr), 0);
     std::string big_req = "GET /ws HTTP/1.1\r\nX-Pad: " + std::string(2060u, 'a') + "\r\n\r\n";

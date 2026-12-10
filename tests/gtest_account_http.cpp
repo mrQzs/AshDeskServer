@@ -456,7 +456,8 @@ TEST(AccountHttpEndpoints, AllTwelveRestRoutesAndMetaTermsPrivacyMetricsWorkEndT
 TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOversizedBodyOrSpoofedXff) {
     ASSERT_TRUE(ash_net_init());
 
-    /* 1. Non-loopback peer cannot spoof XFF/X-Real-IP; trusted loopback prefers X-Real-IP then rightmost untrusted XFF */
+    /* 1. Non-loopback peer cannot spoof XFF/X-Real-IP; trusted loopback takes the rightmost untrusted XFF hop
+     *    (the one its nearest proxy appended) and falls back to X-Real-IP only when XFF has nothing usable */
     {
         ash_ep_t peer{};
         ASSERT_TRUE(ash_ep_parse("203.0.113.50:44321", 1u, &peer));
@@ -470,9 +471,32 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
         ash_http_account_resolve_client_ip(&lo, nullptr, true, "1.1.1.1, 198.51.100.7, 127.0.0.1", nullptr,
                                            resolved, sizeof(resolved));
         EXPECT_STREQ(resolved, "198.51.100.7");
+        /* client-supplied X-Real-IP must not beat the hop the proxy appended to XFF */
         ash_http_account_resolve_client_ip(&lo, nullptr, true, "1.1.1.1, 198.51.100.7", "198.51.100.8",
                                            resolved, sizeof(resolved));
+        EXPECT_STREQ(resolved, "198.51.100.7");
+        ash_http_account_resolve_client_ip(&lo, nullptr, true, "10.0.0.9, 127.0.0.1", "7.7.7.7",
+                                           resolved, sizeof(resolved));
+        EXPECT_STREQ(resolved, "10.0.0.9");
+        ash_http_account_resolve_client_ip(&lo, nullptr, true, nullptr, "198.51.100.8",
+                                           resolved, sizeof(resolved));
         EXPECT_STREQ(resolved, "198.51.100.8");
+        ash_http_account_resolve_client_ip(&lo, nullptr, true, "unknown", "198.51.100.8",
+                                           resolved, sizeof(resolved));
+        EXPECT_STREQ(resolved, "198.51.100.8");
+        ash_http_account_resolve_client_ip(&lo, nullptr, true, nullptr, "not-an-ip",
+                                           resolved, sizeof(resolved));
+        EXPECT_STREQ(resolved, "127.0.0.1");
+        /* an unparseable rightmost hop means the proxy appended nothing: the entries to its left are client data */
+        ash_http_account_resolve_client_ip(&lo, nullptr, true, "7.7.7.7, garbage", nullptr,
+                                           resolved, sizeof(resolved));
+        EXPECT_STREQ(resolved, "127.0.0.1");
+
+        ash_ep_t proxy{};
+        ASSERT_TRUE(ash_ep_parse("192.0.2.10:443", 1u, &proxy));
+        ash_http_account_resolve_client_ip(&proxy, &proxy, false, "1.1.1.1, 198.51.100.7", "7.7.7.7",
+                                           resolved, sizeof(resolved));
+        EXPECT_STREQ(resolved, "198.51.100.7");
     }
 
     /* 2. Slow SMTP (2500 ms) must not block concurrent /prelogin or /meta (< 1000 ms) */
@@ -632,4 +656,49 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
 
     ash_http_account_stop(http);
     ash_account_destroy(acc_svc);
+}
+
+TEST(AccountHttpClientIp, ForgedXRealIpCannotBeatTheForwardedHopOfTheRealClient) {
+    ASSERT_TRUE(ash_net_init());
+
+    ash_account_cfg_t acfg{};
+    ash_account_cfg_defaults(&acfg);
+    acfg.pbkdf2_iters           = 1000u;
+    acfg.allow_otp_without_smtp = true;
+    ash_account_svc_t *svc = ash_account_create(&acfg);
+    ASSERT_NE(svc, nullptr);
+
+    ash_http_account_cfg_t hcfg{};
+    ash_http_account_cfg_defaults(&hcfg);
+    hcfg.port                 = 65535u;
+    hcfg.trust_loopback_proxy = true;
+    hcfg.acc_svc              = svc;
+    ash_http_account_t *http = ash_http_account_start(&hcfg);
+    ASSERT_NE(http, nullptr);
+    const uint16_t port = ash_http_account_port(http);
+
+    auto send_code = [&](int n, const std::string &headers) {
+        return http_call(port, "POST", "/api/v1/account/send-code",
+                         "{\"email\":\"cip" + std::to_string(n) + "@example.com\",\"purpose\":\"register\"}",
+                         headers).status;
+    };
+
+    /* the proxy appended the real client (203.0.113.9) last; the client varies its own X-Real-IP */
+    for (int i = 0; i < 5; ++i) {
+        const std::string hdr = "X-Forwarded-For: 192.0.2.1, 203.0.113.9\r\n"
+                                "X-Real-IP: 198.51.100." + std::to_string(i + 1) + "\r\n";
+        EXPECT_EQ(send_code(i, hdr), 200) << "request " << i;
+    }
+    EXPECT_EQ(send_code(5, "X-Forwarded-For: 192.0.2.1, 203.0.113.9\r\nX-Real-IP: 198.51.100.99\r\n"), 429);
+    EXPECT_EQ(send_code(6, "X-Forwarded-For: 192.0.2.1, 203.0.113.10\r\nX-Real-IP: 198.51.100.99\r\n"), 200);
+
+    /* a proxy that only overwrites X-Real-IP (no XFF) still keys the limit on it */
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(send_code(10 + i, "X-Real-IP: 198.51.100.200\r\n"), 200) << "request " << i;
+    }
+    EXPECT_EQ(send_code(15, "X-Real-IP: 198.51.100.200\r\n"), 429);
+    EXPECT_EQ(send_code(16, "X-Real-IP: 198.51.100.201\r\n"), 200);
+
+    ash_http_account_stop(http);
+    ash_account_destroy(svc);
 }
