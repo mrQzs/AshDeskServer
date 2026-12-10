@@ -586,3 +586,51 @@ TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCo
 
     fs::remove(db_file, ec);
 }
+
+TEST(AccountRateLimit, ActiveLoginBackoffIsNotEvictedByAFloodOfOtherEmails) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.pbkdf2_iters           = 1000u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x22u, sizeof(ver));
+    const ash_acc_device_input_t dev = make_dev("dev-a", "Workstation", "123456789", "windows");
+    ash_acc_auth_result_t auth{};
+    ash_acc_err_detail_t detail{};
+
+    /* The fifth consecutive failure locks the email for 5 s */
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(ash_account_login(svc, "198.51.100.1", "victim@example.com", ver, &dev, true, &auth, &detail),
+                  ASH_ACC_ERR_INVALID_CREDENTIALS);
+    }
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.1", "victim@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_RATE_LIMITED);
+
+    /* More distinct emails than the 4096-entry rate table holds, from many source IPs (15 logins/min/IP), all inside
+     * the 5 s lock; the victim's entry is the oldest throughout */
+    int unexpected = 0;
+    for (int i = 0; i < 4200; ++i) {
+        clock.now_ms += 1ULL;
+        char ip[32];
+        char email[48];
+        std::snprintf(ip, sizeof(ip), "10.%d.%d.%d", (i / 10) / 65536, ((i / 10) / 256) % 256, (i / 10) % 256);
+        std::snprintf(email, sizeof(email), "flood%d@example.com", i);
+        if (ash_account_login(svc, ip, email, ver, &dev, true, &auth, &detail) != ASH_ACC_ERR_INVALID_CREDENTIALS) {
+            ++unexpected;
+        }
+    }
+    ASSERT_EQ(unexpected, 0);
+
+    clock.now_ms += 100ULL;
+    EXPECT_EQ(ash_account_login(svc, "198.51.100.2", "victim@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_RATE_LIMITED)
+        << "victim's lockout was washed out of the table by unrelated emails";
+
+    ash_account_destroy(svc);
+}
