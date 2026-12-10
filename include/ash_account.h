@@ -296,6 +296,7 @@ typedef uint64_t (*ash_acc_now_ms_fn)(void *user_ctx);
 
 typedef struct {
     const char         *db_path;
+    uint32_t            max_db_bytes;          /* Largest db file loaded or written; 0 => 256 MiB. A write that would exceed it fails (ASH_ACC_ERR_STORAGE / flush() false) and leaves the existing file untouched */
     uint32_t            pbkdf2_iters;          /* 0 => ASH_ACC_PBKDF2_ITERS_DEF (100000) */
     bool                allow_otp_without_smtp; /* false in prod; true when unit testing without SMTP */
     ash_acc_send_otp_fn send_otp_fn;           /* Invoked outside svc->mu */
@@ -313,7 +314,8 @@ void ash_account_cfg_defaults(ash_account_cfg_t *cfg);
 ash_account_svc_t *ash_account_create(const ash_account_cfg_t *cfg);
 void               ash_account_destroy(ash_account_svc_t *svc);
 
-/* Flushes pending dirty state atomically (.tmp + fsync + replace). */
+/* Flushes pending dirty state atomically (.tmp + fsync + replace). Returns false without touching the file
+ * if the snapshot would exceed cfg.max_db_bytes. */
 bool ash_account_flush(ash_account_svc_t *svc);
 /* Checks 1s sync-dirty and 5min soft-dirty debounce windows and flushes if elapsed. */
 void ash_account_tick(ash_account_svc_t *svc);
