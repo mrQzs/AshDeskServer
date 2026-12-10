@@ -1381,13 +1381,16 @@ int ash_ws_accept_handshake(const uint8_t *in, size_t in_len,
                     has_real_ip = true;
                 }
             } else if ((nlen == 15u) && ci_eq_n(req + pos, "x-forwarded-for", 15u)) {
-                const char *comma = (const char *)memchr(v, ',', vlen);
-                size_t flen = (comma != NULL) ? (size_t)(comma - v) : vlen;
-                while ((flen > 0u) && ((v[flen - 1u] == ' ') || (v[flen - 1u] == '\t'))) --flen;
-                if ((flen > 0u) && (flen < sizeof(x_fwd_for))) {
-                    memcpy(x_fwd_for, v, flen);
+                /* Only the rightmost hop is the one the nearest proxy appended; the rest is client-supplied */
+                size_t hs = vlen;
+                while ((hs > 0u) && (v[hs - 1u] != ',')) --hs;
+                const char *hop = v + hs;
+                size_t flen = vlen - hs;
+                while ((flen > 0u) && ((*hop == ' ') || (*hop == '\t'))) { ++hop; --flen; }
+                has_fwd_for = (flen > 0u) && (flen < sizeof(x_fwd_for));
+                if (has_fwd_for) {
+                    memcpy(x_fwd_for, hop, flen);
                     x_fwd_for[flen] = '\0';
-                    has_fwd_for = true;
                 }
             }
         }
@@ -1414,13 +1417,11 @@ int ash_ws_accept_handshake(const uint8_t *in, size_t in_len,
     if ((wn <= 0) || ((size_t)wn >= out_cap)) return -1;
 
     if (opt_real_ip != NULL) {
-        const char *cand_ip = has_real_ip ? x_real_ip : (has_fwd_for ? x_fwd_for : NULL);
-        if (cand_ip != NULL) {
-            ash_ep_t tmp;
-            if (ash_ep_parse(cand_ip, 1u, &tmp)) {
-                tmp.port = 0u;
-                *opt_real_ip = tmp;
-            }
+        ash_ep_t tmp;
+        if ((has_fwd_for && ash_ep_parse(x_fwd_for, 1u, &tmp)) ||
+            (has_real_ip && ash_ep_parse(x_real_ip, 1u, &tmp))) {
+            tmp.port = 0u;
+            *opt_real_ip = tmp;
         }
     }
     return (int)hdr_end;

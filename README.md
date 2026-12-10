@@ -157,7 +157,7 @@ journalctl -u ashdesk-server -f        # 日志；/metrics 只在本机 127.0.0.
 ```
 
 ### 6. WebSocket 与 TLS 反向代理（Nginx / Caddy）
-`ash_server` 在现有 `--tcp-port 443` 上同时自动识别 RFC 4571 裸 TCP、TLS AppData 与标准 RFC 6455 WebSocket（`/ws`）。若前面挂 Nginx / Caddy 卸载 TLS（`wss://`），可用 `--ws-port 44380` 单独监听回源 WebSocket 口，默认仅信任本机回环发来的 `X-Real-IP` / `X-Forwarded-For`（若反代在另一台内网机器上，可加 `--trusted-proxy <反代IP>`）：
+`ash_server` 在现有 `--tcp-port 443` 上同时自动识别 RFC 4571 裸 TCP、TLS AppData 与标准 RFC 6455 WebSocket（`/ws`）。若前面挂 Nginx / Caddy 卸载 TLS（`wss://`），可用 `--ws-port 44380` 单独监听回源 WebSocket 口，默认仅信任本机回环发来的 `X-Forwarded-For` / `X-Real-IP`（若反代在另一台内网机器上，可加 `--trusted-proxy <反代IP>`）。来源 IP 取 `X-Forwarded-For` 最右一跳（最近一跳反代追加的那个；客户端自己写的值只会在它左边），没有该头才取 `X-Real-IP`。所以**反代必须追加 `X-Forwarded-For`**（Nginx 用 `$proxy_add_x_forwarded_for`；Caddy `reverse_proxy` 默认就会设置，但它不改写 `X-Real-IP`，客户端自带的值会原样到达，所以 `X-Real-IP` 不再优先于 `X-Forwarded-For`），只设 `X-Real-IP` 而不管 `X-Forwarded-For` 的话，客户端可以自带 `X-Forwarded-For` 伪造来源，绕过按 IP 的限速与封禁：
 ```nginx
 location /ws {
     proxy_pass http://127.0.0.1:44380;
@@ -165,6 +165,7 @@ location /ws {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 }
 ```
 

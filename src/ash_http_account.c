@@ -937,25 +937,8 @@ void ash_http_account_resolve_client_ip(const ash_ep_t *peer,
     bool trusted = is_trusted_proxy_ep(peer, trusted_proxy, trust_loopback);
 
     if (trusted) {
-        /* Prefer X-Real-IP first (matching ash_wire.c) */
-        if ((xreal != NULL) && (xreal[0] != '\0')) {
-            const char *xr = xreal;
-            while (*xr == ' ') ++xr;
-            size_t rlen = strlen(xr);
-            while ((rlen > 0u) && (xr[rlen - 1u] == ' ')) --rlen;
-            if ((rlen > 0u) && (rlen < 64u)) {
-                char ip_buf[64];
-                memcpy(ip_buf, xr, rlen);
-                ip_buf[rlen] = '\0';
-                ash_ep_t parsed;
-                if (ash_ep_parse(ip_buf, 1u, &parsed)) {
-                    ep_ip_only_str(&parsed, out, cap);
-                    return;
-                }
-            }
-        }
-
-        /* Otherwise walk X-Forwarded-For rightmost-to-leftmost, skipping trusted proxy hops */
+        /* Only the hop the nearest proxy appended to the right of X-Forwarded-For is trustworthy; everything to its
+         * left, and X-Real-IP unless the proxy overwrote it, is whatever the client sent. */
         if ((xff != NULL) && (xff[0] != '\0')) {
             size_t xlen = strlen(xff);
             size_t end = xlen;
@@ -971,26 +954,41 @@ void ash_http_account_resolve_client_ip(const ash_ep_t *peer,
                 while ((s < e) && (xff[s] == ' ')) ++s;
                 while ((e > s) && (xff[e - 1u] == ' ')) --e;
                 size_t tlen = e - s;
-                if ((tlen > 0u) && (tlen < 64u)) {
-                    char ip_buf[64];
-                    memcpy(ip_buf, xff + s, tlen);
-                    ip_buf[tlen] = '\0';
-                    ash_ep_t parsed;
-                    if (ash_ep_parse(ip_buf, 1u, &parsed)) {
-                        if (!is_trusted_proxy_ep(&parsed, trusted_proxy, trust_loopback)) {
-                            ep_ip_only_str(&parsed, out, cap);
-                            return;
-                        }
-                        fallback_ep = parsed;
-                        has_fallback = true;
-                    }
+                char ip_buf[64];
+                ash_ep_t parsed;
+                if ((tlen == 0u) || (tlen >= sizeof(ip_buf))) break;
+                memcpy(ip_buf, xff + s, tlen);
+                ip_buf[tlen] = '\0';
+                if (!ash_ep_parse(ip_buf, 1u, &parsed)) break;
+                if (!is_trusted_proxy_ep(&parsed, trusted_proxy, trust_loopback)) {
+                    ep_ip_only_str(&parsed, out, cap);
+                    return;
                 }
+                fallback_ep = parsed;
+                has_fallback = true;
                 if (comma == 0u) break;
                 end = comma - 1u;
             }
             if (has_fallback) {
                 ep_ip_only_str(&fallback_ep, out, cap);
                 return;
+            }
+        }
+
+        if ((xreal != NULL) && (xreal[0] != '\0')) {
+            const char *xr = xreal;
+            while (*xr == ' ') ++xr;
+            size_t rlen = strlen(xr);
+            while ((rlen > 0u) && (xr[rlen - 1u] == ' ')) --rlen;
+            if ((rlen > 0u) && (rlen < 64u)) {
+                char ip_buf[64];
+                memcpy(ip_buf, xr, rlen);
+                ip_buf[rlen] = '\0';
+                ash_ep_t parsed;
+                if (ash_ep_parse(ip_buf, 1u, &parsed)) {
+                    ep_ip_only_str(&parsed, out, cap);
+                    return;
+                }
             }
         }
     }
