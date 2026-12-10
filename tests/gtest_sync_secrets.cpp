@@ -672,3 +672,87 @@ TEST(SyncSecrets, RotatedItemsNewSecretIdsQuotaEvictionCursorAndAshaReload) {
     ash_account_destroy(svc2);
     fs::remove(db_file, ec);
 }
+
+/* The proof for replacing the secrets envelope is (old_sec_proof_key, HMAC(old_sec_proof_key, "envelope:"+epoch)) and the
+ * key travels in the same request, so whoever saw one request (that never reached the server, or was answered 409) can
+ * authorize a different envelope with it. A proof that cannot be reused for another payload needs a server challenge or a
+ * payload-bound signature, i.e. a wire change on both sides (F15-5): disabled until that is decided, run with
+ * --gtest_also_run_disabled_tests. */
+TEST(SyncSecrets, DISABLED_ObservedEnvelopeProofCannotAuthorizeADifferentEnvelope) {
+    ASSERT_TRUE(ash_net_init());
+    SecCtx ctx;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.pbkdf2_iters           = 1000u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = sec_otp_cb;
+    cfg.now_ms_fn              = sec_now_cb;
+    cfg.user_ctx               = &ctx;
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cd = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.1", "sec2@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cd, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_kdf_t acc_kdf = make_kdf(0x10u);
+    uint8_t acc_ver[32];
+    std::memset(acc_ver, 0x22u, sizeof(acc_ver));
+    const uint8_t cfg_env[16] = { 1, 2, 3 };
+    const auto dA = make_dev("dev-A", "WinA");
+    ash_acc_auth_result_t authA{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.1", "sec2@example.com", ctx.last_code.c_str(),
+                                   &acc_kdf, acc_ver, cfg_env, sizeof(cfg_env), 1u, &dA, true, &authA, &detail),
+              ASH_ACC_OK);
+
+    ash_http_account_cfg_t hcfg{};
+    ash_http_account_cfg_defaults(&hcfg);
+    hcfg.port    = 65535u;
+    hcfg.acc_svc = svc;
+    ash_http_account_t *http = ash_http_account_start(&hcfg);
+    ASSERT_NE(http, nullptr);
+    const uint16_t port = ash_http_account_port(http);
+
+    uint8_t proof_k1[32], proof_v1[32], proof_v_attacker[32];
+    std::memset(proof_k1, 0xA1u, sizeof(proof_k1));
+    std::memset(proof_v_attacker, 0xEEu, sizeof(proof_v_attacker));
+    ash_sha256(proof_k1, 32u, proof_v1);
+
+    const uint8_t pass_env1[24]     = { 0x11u, 0x22u };
+    const uint8_t rec_env1[24]      = { 0x33u, 0x44u };
+    const uint8_t pass_env_evil[24] = { 0xDEu, 0xADu };
+    const std::string kdf_json =
+        "{\"alg\":\"argon2id\",\"salt\":\"" + to_b64(acc_kdf.salt, 16u) + "\",\"m_kib\":32768,\"t\":6,\"p\":4,\"ver\":1}";
+
+    ASSERT_EQ(http_call(port, "PUT", "/api/v1/sync/secrets/envelope",
+                        "{\"sec_key_epoch\":1,\"kdf\":" + kdf_json + ","
+                        "\"passphrase_envelope\":\"" + to_b64(pass_env1, sizeof(pass_env1)) + "\","
+                        "\"recovery_envelope\":\"" + to_b64(rec_env1, sizeof(rec_env1)) + "\","
+                        "\"new_sec_proof_verifier\":\"" + to_b64(proof_v1, 32u) + "\"}",
+                        authA.access_token).status,
+              200);
+
+    /* The user's own request is dropped before it reaches the server; the proof inside it is all the attacker needs to
+     * replace the envelope with one of their own */
+    uint8_t observed_mac[32];
+    compute_proof_hmac(proof_k1, 2u, observed_mac);
+    const HttpResp r_forged = http_call(port, "PUT", "/api/v1/sync/secrets/envelope",
+                                        "{\"sec_key_epoch\":2,\"expected_epoch\":1,\"kdf\":" + kdf_json + ","
+                                        "\"passphrase_envelope\":\"" + to_b64(pass_env_evil, sizeof(pass_env_evil)) + "\","
+                                        "\"recovery_envelope\":\"" + to_b64(rec_env1, sizeof(rec_env1)) + "\","
+                                        "\"new_sec_proof_verifier\":\"" + to_b64(proof_v_attacker, 32u) + "\","
+                                        "\"old_sec_proof_key\":\"" + to_b64(proof_k1, 32u) + "\","
+                                        "\"sec_proof_hmac\":\"" + to_b64(observed_mac, 32u) + "\"}",
+                                        authA.access_token);
+    EXPECT_EQ(r_forged.status, 401);
+    EXPECT_EQ(json_get_str(r_forged.body, "error"), "proof_invalid");
+
+    const HttpResp r_get = http_call(port, "GET", "/api/v1/sync/secrets/envelope", "", authA.access_token);
+    ASSERT_EQ(r_get.status, 200);
+    EXPECT_EQ(json_get_u64(r_get.body, "sec_key_epoch"), 1ULL);
+    EXPECT_EQ(json_get_str(r_get.body, "passphrase_envelope"), to_b64(pass_env1, sizeof(pass_env1)));
+
+    ash_http_account_stop(http);
+    ash_account_destroy(svc);
+}
