@@ -280,6 +280,107 @@ private:
     int               count_     = 0;
 };
 
+/* The raw bytes the server answered with; the send side is closed first so a truncated request ends the read. */
+std::string http_half_close_exchange(uint16_t port, const std::string &raw_request) {
+    ash_sock_t s = connect_loopback_tcp(port);
+    if (s == ASH_INVALID_SOCK) return {};
+    (void)send_raw_all(s, raw_request.data(), raw_request.size());
+#ifdef _WIN32
+    (void)shutdown(s, SD_SEND);
+#else
+    (void)shutdown(s, SHUT_WR);
+#endif
+    std::string raw;
+    char buf[4096];
+    for (;;) {
+#ifdef _WIN32
+        int rd = recv(s, buf, static_cast<int>(sizeof(buf)), 0);
+#else
+        ssize_t rd = recv(s, buf, sizeof(buf), 0);
+#endif
+        if (rd <= 0) break;
+        raw.append(buf, static_cast<size_t>(rd));
+    }
+    ash_sock_close(s);
+    return raw;
+}
+
+/* Account service behind a real HTTP listener with a controllable clock; loopback peer, so X-Forwarded-For picks the client IP. */
+struct StandaloneHttpAccount {
+    std::atomic<uint64_t> now_ms{ 1700000000000ULL };
+    std::mutex            mu;
+    std::string           code;
+    ash_account_svc_t    *svc  = nullptr;
+    ash_http_account_t   *http = nullptr;
+    uint16_t              port = 0u;
+
+    StandaloneHttpAccount() {
+        ash_account_cfg_t acfg{};
+        ash_account_cfg_defaults(&acfg);
+        acfg.pbkdf2_iters           = 1000u;
+        acfg.allow_otp_without_smtp = true;
+        acfg.now_ms_fn              = [](void *c) { return static_cast<StandaloneHttpAccount *>(c)->now_ms.load(); };
+        acfg.on_otp_issued          = [](const char *, ash_acc_otp_purpose_t, const char *code6, void *c) {
+            auto *self = static_cast<StandaloneHttpAccount *>(c);
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->code = code6 ? code6 : "";
+        };
+        acfg.user_ctx = this;
+        svc = ash_account_create(&acfg);
+        if (svc == nullptr) return;
+
+        ash_http_account_cfg_t hcfg{};
+        ash_http_account_cfg_defaults(&hcfg);
+        hcfg.port    = 65535u;
+        hcfg.acc_svc = svc;
+        http         = ash_http_account_start(&hcfg);
+        if (http != nullptr) port = ash_http_account_port(http);
+    }
+
+    ~StandaloneHttpAccount() {
+        if (http != nullptr) ash_http_account_stop(http);
+        if (svc != nullptr) ash_account_destroy(svc);
+    }
+
+    std::string last_code() {
+        std::lock_guard<std::mutex> lk(mu);
+        return code;
+    }
+
+    static std::string xff(const std::string &ip) { return "X-Forwarded-For: " + ip + "\r\n"; }
+
+    static std::string device_json(const std::string &id) {
+        return "{\"device_id\":\"" + id + "\",\"device_name\":\"PC\",\"platform\":\"windows\"}";
+    }
+
+    HttpResp send_code(const std::string &email, const std::string &purpose, const std::string &ip) {
+        return http_call(port, "POST", "/api/v1/account/send-code",
+                         "{\"email\":\"" + email + "\",\"purpose\":\"" + purpose + "\"}", xff(ip));
+    }
+
+    HttpResp login(const std::string &email, uint8_t verifier_byte, const std::string &ip) {
+        uint8_t ver[32];
+        std::memset(ver, verifier_byte, sizeof(ver));
+        return http_call(port, "POST", "/api/v1/account/login",
+                         "{\"email\":\"" + email + "\",\"auth_verifier\":\"" + to_b64(ver, 32u) + "\","
+                         "\"device\":" + device_json("d1") + ",\"keep_signed_in\":true}", xff(ip));
+    }
+
+    HttpResp register_account(const std::string &email, uint8_t verifier_byte, const std::string &ip) {
+        const HttpResp sc = send_code(email, "register", ip);
+        if (sc.status != 200) return sc;
+        uint8_t salt[16], ver[32], env[20];
+        std::memset(salt, 0x11u, sizeof(salt));
+        std::memset(ver, verifier_byte, sizeof(ver));
+        std::memset(env, 0x44u, sizeof(env));
+        return http_call(port, "POST", "/api/v1/account/register",
+                         "{\"email\":\"" + email + "\",\"code\":\"" + last_code() + "\","
+                         "\"kdf\":{\"alg\":\"argon2id\",\"salt\":\"" + to_b64(salt, 16u) + "\",\"m\":32768,\"t\":6,\"p\":4},"
+                         "\"auth_verifier\":\"" + to_b64(ver, 32u) + "\",\"cfg_key_envelope\":\"" + to_b64(env, 20u) + "\","
+                         "\"cfg_key_epoch\":1,\"device\":" + device_json("d1") + ",\"keep_signed_in\":true}", xff(ip));
+    }
+};
+
 } // namespace
 
 TEST(AccountHttpEndpoints, AllTwelveRestRoutesAndMetaTermsPrivacyMetricsWorkEndToEnd) {
@@ -536,11 +637,11 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
     EXPECT_EQ(r_crlf.status, 400);
     EXPECT_EQ(json_get_str(r_crlf.body, "error"), "invalid_email");
 
-    /* Malformed HTTP/JSON fuzz inputs must not crash server */
-    (void)http_raw_exchange(port, "GARBAGE\r\n\r\n");
-    (void)http_raw_exchange(port, "POST /api/v1/account/login HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-    (void)http_call(port, "POST", "/api/v1/account/login", "{not-json");
-    (void)http_call(port, "DELETE", "/api/v1/account/devices/%00bad", "");
+    /* Malformed HTTP/JSON inputs are answered with a definite 400 and leave the server serving */
+    EXPECT_EQ(http_raw_exchange(port, "GARBAGE\r\n\r\n").status, 400);
+    EXPECT_EQ(http_raw_exchange(port, "POST /api/v1/account/login HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").status, 400);
+    EXPECT_EQ(http_call(port, "POST", "/api/v1/account/login", "{not-json").status, 400);
+    EXPECT_EQ(http_call(port, "DELETE", "/api/v1/account/devices/%00bad", "").status, 400);
     EXPECT_EQ(http_call(port, "GET", "/api/v1/account/meta", "").status, 200);
 
     slow_req.join();
@@ -632,4 +733,319 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
 
     ash_http_account_stop(http);
     ash_account_destroy(acc_svc);
+}
+
+TEST(AccountHttpHardening, OversizedHeadersDeepNestingAndNulEscapesGetDefiniteClientErrors) {
+    ASSERT_TRUE(ash_net_init());
+    StandaloneHttpAccount env;
+    ASSERT_NE(env.port, 0u);
+
+    /* Exactly 16 KiB of header bytes with no blank line: 431. Nothing is left unread, so the close cannot reset the reply. */
+    std::string unterminated = "GET /api/v1/account/meta HTTP/1.1\r\nX-Pad: ";
+    unterminated.append(16384u - unterminated.size(), 'a');
+    const HttpResp r431 = http_raw_exchange(env.port, unterminated);
+    EXPECT_EQ(r431.status, 431);
+    EXPECT_EQ(json_get_str(r431.body, "error"), "headers_too_large");
+
+    std::string big_but_complete = "GET /api/v1/account/meta HTTP/1.1\r\nX-Pad: ";
+    big_but_complete.append(16000u, 'a');
+    big_but_complete += "\r\n\r\n";
+    EXPECT_EQ(http_raw_exchange(env.port, big_but_complete).status, 200);
+
+    EXPECT_EQ(http_raw_exchange(env.port, "POST /api/v1/account/login HTTP/1.1\r\n"
+                                          "Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}").status, 400);
+    EXPECT_EQ(http_raw_exchange(env.port, "POST /api/v1/account/login HTTP/1.1\r\n"
+                                          "Content-Length: 12abc\r\n\r\n").status, 400);
+    EXPECT_EQ(http_call(env.port, "GET", "/no/such/route", "").status, 404);
+
+    const auto post_login = [&](const std::string &body) {
+        return http_call(env.port, "POST", "/api/v1/account/login", body);
+    };
+    EXPECT_EQ(post_login(std::string(ASH_HTTP_ACC_MAX_BODY_BYTES, '[')).status, 400);
+
+    std::string too_deep = "{\"a\":";
+    too_deep.append(40u, '[');
+    too_deep += "1";
+    too_deep.append(40u, ']');
+    too_deep += "}";
+    const HttpResp r_deep = post_login(too_deep);
+    EXPECT_EQ(r_deep.status, 400);
+    EXPECT_EQ(json_get_str(r_deep.body, "error"), "invalid_json");
+
+    std::string too_many_nodes = "{\"a\":[1";
+    for (int i = 0; i < 20000; ++i) too_many_nodes += ",1";
+    too_many_nodes += "]}";
+    ASSERT_LE(too_many_nodes.size(), static_cast<size_t>(ASH_HTTP_ACC_MAX_BODY_BYTES));
+    const HttpResp r_nodes = post_login(too_many_nodes);
+    EXPECT_EQ(r_nodes.status, 400);
+    EXPECT_EQ(json_get_str(r_nodes.body, "error"), "invalid_json");
+
+    const HttpResp r_nul = post_login("{\"email\":\"a\\u0000b@example.com\"}");
+    EXPECT_EQ(r_nul.status, 400);
+    EXPECT_EQ(json_get_str(r_nul.body, "error"), "invalid_json");
+    EXPECT_EQ(post_login("{\"email\":\"a\\ud800b@example.com\"}").status, 400);
+
+    EXPECT_EQ(http_call(env.port, "GET", "/api/v1/account/meta", "").status, 200);
+}
+
+TEST(AccountHttpHardening, LoginIsLimitedPerIpAndLockedPerEmailOverHttp) {
+    ASSERT_TRUE(ash_net_init());
+    StandaloneHttpAccount env;
+    ASSERT_NE(env.port, 0u);
+    const std::string victim = "victim@example.com";
+    ASSERT_EQ(env.register_account(victim, 0x22u, "10.50.0.1").status, 200);
+
+    /* 15 logins per minute per source IP, then 429 with retry_after_sec; another IP and the next window are served */
+    for (int i = 0; i < 15; ++i) {
+        const HttpResp r = env.login("nobody" + std::to_string(i) + "@example.com", 0x22u, "10.50.1.1");
+        ASSERT_EQ(r.status, 401) << "attempt " << i;
+        ASSERT_EQ(json_get_str(r.body, "error"), "invalid_credentials");
+    }
+    const HttpResp limited = env.login("nobody99@example.com", 0x22u, "10.50.1.1");
+    EXPECT_EQ(limited.status, 429);
+    EXPECT_EQ(json_get_str(limited.body, "error"), "rate_limited");
+    EXPECT_GE(json_get_u64(limited.body, "retry_after_sec"), 1ULL);
+    EXPECT_LE(json_get_u64(limited.body, "retry_after_sec"), 60ULL);
+    EXPECT_EQ(env.login("nobody99@example.com", 0x22u, "10.50.1.2").status, 401);
+    env.now_ms += 61000ULL;
+    EXPECT_EQ(env.login("nobody99@example.com", 0x22u, "10.50.1.1").status, 401);
+
+    /* Five wrong passwords from five different IPs lock the account even against the right password */
+    for (int i = 0; i < 5; ++i) {
+        const HttpResp r = env.login(victim, 0x99u, "10.50.2." + std::to_string(i + 1));
+        ASSERT_EQ(r.status, 401) << "wrong password " << i;
+        ASSERT_EQ(json_get_str(r.body, "error"), "invalid_credentials");
+    }
+    const HttpResp locked = env.login(victim, 0x22u, "10.50.2.100");
+    EXPECT_EQ(locked.status, 429);
+    EXPECT_EQ(json_get_str(locked.body, "error"), "rate_limited");
+    EXPECT_GE(json_get_u64(locked.body, "retry_after_sec"), 1ULL);
+    EXPECT_LE(json_get_u64(locked.body, "retry_after_sec"), 5ULL);
+    EXPECT_EQ(env.login("nobody98@example.com", 0x22u, "10.50.2.100").status, 401);
+
+    /* The next failure after the lock lapses doubles the wait; a success clears the streak */
+    env.now_ms += 6000ULL;
+    EXPECT_EQ(env.login(victim, 0x99u, "10.50.2.101").status, 401);
+    const HttpResp longer = env.login(victim, 0x22u, "10.50.2.102");
+    EXPECT_EQ(longer.status, 429);
+    EXPECT_GT(json_get_u64(longer.body, "retry_after_sec"), 5ULL);
+    EXPECT_LE(json_get_u64(longer.body, "retry_after_sec"), 15ULL);
+    env.now_ms += 16000ULL;
+    EXPECT_EQ(env.login(victim, 0x22u, "10.50.2.103").status, 200);
+    EXPECT_EQ(env.login(victim, 0x99u, "10.50.2.104").status, 401);
+    EXPECT_EQ(env.login(victim, 0x22u, "10.50.2.105").status, 200);
+}
+
+TEST(AccountHttpHardening, ResetCodeIsBurnedAfterFiveWrongGuessesOverHttp) {
+    ASSERT_TRUE(ash_net_init());
+    StandaloneHttpAccount env;
+    ASSERT_NE(env.port, 0u);
+    const std::string email = "reset@example.com";
+    ASSERT_EQ(env.register_account(email, 0x22u, "10.60.0.1").status, 200);
+
+    env.now_ms += 65000ULL;
+    ASSERT_EQ(env.send_code(email, "reset_password", "10.60.0.2").status, 200);
+    const std::string right = env.last_code();
+    const std::string wrong = (right == "000000") ? "111111" : "000000";
+    const auto verify = [&](const std::string &code) {
+        return http_call(env.port, "POST", "/api/v1/account/reset-password/verify",
+                         "{\"email\":\"" + email + "\",\"code\":\"" + code + "\"}",
+                         StandaloneHttpAccount::xff("10.60.0.3"));
+    };
+
+    for (uint64_t left = 4u; left >= 1u; --left) {
+        const HttpResp r = verify(wrong);
+        ASSERT_EQ(r.status, 400);
+        ASSERT_EQ(json_get_str(r.body, "error"), "otp_invalid");
+        EXPECT_EQ(json_get_u64(r.body, "remaining_attempts"), left);
+    }
+    const HttpResp fifth = verify(wrong);
+    EXPECT_EQ(fifth.status, 400);
+    EXPECT_EQ(json_get_str(fifth.body, "error"), "otp_expired");
+    const HttpResp after = verify(right);
+    EXPECT_EQ(after.status, 400);
+    EXPECT_EQ(json_get_str(after.body, "error"), "otp_expired");
+}
+
+namespace {
+
+/* First non-loopback IPv4 the host would use to reach the outside, or empty when it has none. */
+std::string host_lan_ipv4() {
+    ash_sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == ASH_INVALID_SOCK) return {};
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_port   = htons(9);
+    inet_pton(AF_INET, "192.0.2.1", &remote.sin_addr);
+    std::string out;
+    if (connect(s, reinterpret_cast<const sockaddr *>(&remote), static_cast<socklen_t>(sizeof(remote))) == 0) {
+        sockaddr_in local{};
+        socklen_t   len = static_cast<socklen_t>(sizeof(local));
+        char        text[64]{};
+        if ((getsockname(s, reinterpret_cast<sockaddr *>(&local), &len) == 0) &&
+            (inet_ntop(AF_INET, &local.sin_addr, text, sizeof(text)) != nullptr) &&
+            (local.sin_addr.s_addr != 0u) && ((ntohl(local.sin_addr.s_addr) >> 24u) != 127u)) {
+            out = text;
+        }
+    }
+    ash_sock_close(s);
+    return out;
+}
+
+bool tcp_connects(const std::string &ip, uint16_t port) {
+    ash_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == ASH_INVALID_SOCK) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(port);
+    inet_pton(AF_INET, ip.c_str(), &addr.sin_addr);
+    const bool ok = connect(s, reinterpret_cast<const sockaddr *>(&addr), static_cast<socklen_t>(sizeof(addr))) == 0;
+    ash_sock_close(s);
+    return ok;
+}
+
+} // namespace
+
+TEST(AccountHttpHardening, MetricsAreNotOnTheAccountPortAndBothListenersDefaultToLoopback) {
+    ASSERT_TRUE(ash_net_init());
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_http_expose.db";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    const std::string db_str = db_file.string();
+
+    ash_server_cfg_t cfg{};
+    ash_server_cfg_defaults(&cfg);
+    cfg.bind_ip              = "127.0.0.1";
+    cfg.udp_port             = 0u;
+    cfg.enable_nat_probe     = false;
+    cfg.account_port         = 65535u;
+    cfg.metrics_port         = 65535u;
+    cfg.account_db_path      = db_str.c_str();
+    cfg.account_pbkdf2_iters = 1000u;
+    /* account_bind_ip and metrics_bind_ip stay at their defaults on purpose */
+
+    ash_server_t *srv = ash_server_create(&cfg);
+    ASSERT_NE(srv, nullptr);
+    ASSERT_TRUE(ash_server_start(srv));
+    const uint16_t acc_port = ash_server_account_port(srv);
+    const uint16_t met_port = ash_server_metrics_port(srv);
+    ASSERT_NE(acc_port, 0u);
+    ASSERT_NE(met_port, 0u);
+
+    EXPECT_EQ(http_call(acc_port, "GET", "/metrics", "").status, 404);
+    EXPECT_EQ(http_call(acc_port, "GET", "/healthz", "").status, 404);
+    EXPECT_EQ(http_call(met_port, "GET", "/healthz", "").status, 200);
+
+    const std::string lan = host_lan_ipv4();
+    if (!lan.empty()) {
+        EXPECT_FALSE(tcp_connects(lan, acc_port)) << "account listener reachable on " << lan;
+        EXPECT_FALSE(tcp_connects(lan, met_port)) << "metrics listener reachable on " << lan;
+    }
+
+    ash_server_destroy(srv);
+    fs::remove(db_file, ec);
+    if (lan.empty()) GTEST_SKIP() << "host has no non-loopback IPv4 address to probe";
+}
+
+namespace {
+
+uint64_t xorshift64(uint64_t &s) {
+    s ^= s << 13u;
+    s ^= s >> 7u;
+    s ^= s << 17u;
+    return s;
+}
+
+std::string mutate_request(std::string req, uint64_t &rng) {
+    static const std::vector<std::string> kTokens = {
+        "\r\n", "\r\n\r\n", "Content-Length: ", "Transfer-Encoding: chunked\r\n", "%00", "\\u0000", "\\ud800",
+        "{{{{{{{{{{{{{{{{{{{{", "[[[[[[[[[[[[[[[[[[[[", "18446744073709551616", "-1", "\"", "..", " HTTP/1.1",
+        std::string("\0", 1u),
+    };
+    const unsigned ops = 1u + static_cast<unsigned>(xorshift64(rng) % 4u);
+    for (unsigned i = 0u; i < ops; ++i) {
+        if (req.empty()) break;
+        const size_t pos = static_cast<size_t>(xorshift64(rng) % req.size());
+        switch (xorshift64(rng) % 5u) {
+        case 0: req[pos] = static_cast<char>(xorshift64(rng) & 0xFFu); break;
+        case 1: req.erase(pos, 1u + static_cast<size_t>(xorshift64(rng) % 16u)); break;
+        case 2: req.insert(pos, kTokens[xorshift64(rng) % kTokens.size()]); break;
+        case 3: req.resize(pos); break;
+        default: req.insert(pos, req.substr(pos, 1u + static_cast<size_t>(xorshift64(rng) % 32u))); break;
+        }
+    }
+    return req;
+}
+
+std::string printable_prefix(const std::string &s) {
+    std::string out;
+    for (size_t i = 0u; (i < s.size()) && (i < 300u); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if ((c >= 0x20u) && (c < 0x7Fu)) out += static_cast<char>(c);
+        else { char esc[8]; std::snprintf(esc, sizeof(esc), "\\x%02x", c); out += esc; }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(AccountHttpHardening, SeededMutationsOfValidRequestsNeverCrashOrAnswer5xx) {
+    ASSERT_TRUE(ash_net_init());
+    StandaloneHttpAccount env;
+    ASSERT_NE(env.port, 0u);
+    const HttpResp reg = env.register_account("mut@example.com", 0x22u, "10.70.0.1");
+    ASSERT_EQ(reg.status, 200);
+    const std::string access  = json_get_str(reg.body, "access_token");
+    const std::string refresh = json_get_str(reg.body, "refresh_token");
+    ASSERT_FALSE(access.empty());
+
+    uint8_t ver[32];
+    std::memset(ver, 0x22u, sizeof(ver));
+    struct Seed { std::string method, path, body; bool auth; };
+    const std::vector<Seed> seeds = {
+        { "GET",    "/api/v1/account/meta", "", false },
+        { "POST",   "/api/v1/account/prelogin", "{\"email\":\"mut@example.com\"}", false },
+        { "POST",   "/api/v1/account/login",
+          "{\"email\":\"mut@example.com\",\"auth_verifier\":\"" + to_b64(ver, 32u) + "\",\"device\":" +
+          StandaloneHttpAccount::device_json("d1") + ",\"keep_signed_in\":true}", false },
+        { "POST",   "/api/v1/account/send-code", "{\"email\":\"mut@example.com\",\"purpose\":\"reset_password\"}", false },
+        { "POST",   "/api/v1/account/reset-password/verify", "{\"email\":\"mut@example.com\",\"code\":\"123456\"}", false },
+        { "POST",   "/api/v1/account/token/refresh", "{\"refresh_token\":\"" + refresh + "\"}", false },
+        { "GET",    "/api/v1/account/devices", "", true },
+        { "DELETE", "/api/v1/account/devices/d1", "", true },
+        { "GET",    "/api/v1/sync/devices", "", true },
+        { "GET",    "/api/v1/sync/secrets", "", true },
+        { "PUT",    "/api/v1/sync/settings/basic",
+          "{\"base_version\":0,\"cfg_key_epoch\":1,\"client_mutation_id\":\"m1\",\"schema_version\":1,"
+          "\"ciphertext_b64\":\"AAAAAAAAAAAAAAAAAAAAAA==\"}", true },
+    };
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    constexpr int kIterations = 600;
+    int answered = 0;
+    for (int i = 0; i < kIterations; ++i) {
+        const Seed &sd = seeds[static_cast<size_t>(i) % seeds.size()];
+        std::string req = sd.method + " " + sd.path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" +
+                          "X-Forwarded-For: 10.71." + std::to_string(i / 250) + "." + std::to_string(i % 250 + 1) + "\r\n";
+        if (sd.auth) req += "Authorization: Bearer " + access + "\r\n";
+        if (!sd.body.empty()) {
+            req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(sd.body.size()) + "\r\n";
+        }
+        req += "\r\n" + sd.body;
+        req = mutate_request(std::move(req), rng);
+
+        const std::string raw = http_half_close_exchange(env.port, req);
+        if (raw.empty()) continue;
+        ++answered;
+        ASSERT_GE(raw.size(), 12u) << "mutation " << i << ": " << printable_prefix(req);
+        ASSERT_EQ(raw.compare(0u, 7u, "HTTP/1."), 0) << "mutation " << i << ": " << printable_prefix(req);
+        const int status = std::atoi(raw.c_str() + 9);
+        ASSERT_GE(status, 200) << "mutation " << i << ": " << printable_prefix(req);
+        ASSERT_LT(status, 500) << "mutation " << i << ": " << printable_prefix(req);
+    }
+    EXPECT_GT(answered, kIterations / 4);
+
+    EXPECT_EQ(http_call(env.port, "GET", "/api/v1/account/meta", "").status, 200);
+    EXPECT_EQ(env.login("mut@example.com", 0x22u, "10.72.0.1").status, 200);
 }

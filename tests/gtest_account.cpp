@@ -375,6 +375,64 @@ TEST(AccountAuth, ChangePasswordRequiresOldVerifierAndBlankResetBumpsEpochAndWip
     ash_account_destroy(svc);
 }
 
+TEST(AccountAuth, RefreshTokenRotatesOnUseAndReplayedOrCrossUsedTokensAreRejected) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.pbkdf2_iters           = 1000u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.70", "rot@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_kdf_t kdf = make_valid_kdf();
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    const uint8_t env[12] = { 1, 2, 3 };
+    const ash_acc_device_input_t dev = make_dev("dev-rot", "Rot", "100200300", "windows");
+    ash_acc_auth_result_t a0{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.70", "rot@example.com", clock.last_code.c_str(),
+                                   &kdf, ver, env, sizeof(env), 1u, &dev, false, &a0, &detail),
+              ASH_ACC_OK);
+
+    char acc1[ASH_ACC_TOKEN_STR_MAX]{}, ref1[ASH_ACC_TOKEN_STR_MAX]{};
+    ASSERT_EQ(ash_account_refresh_token(svc, a0.refresh_token, acc1, ref1, &detail), ASH_ACC_OK);
+    EXPECT_STRNE(acc1, a0.access_token);
+    EXPECT_STRNE(ref1, a0.refresh_token);
+
+    /* The used refresh token and the replaced access token are dead; reuse does not revoke the live session */
+    char tmp_acc[ASH_ACC_TOKEN_STR_MAX]{}, tmp_ref[ASH_ACC_TOKEN_STR_MAX]{};
+    EXPECT_EQ(ash_account_refresh_token(svc, a0.refresh_token, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+    EXPECT_EQ(ash_account_authenticate(svc, a0.access_token, nullptr, nullptr, &detail), ASH_ACC_ERR_UNAUTHORIZED);
+
+    /* An access token is not a refresh credential and a refresh token is not a bearer token */
+    EXPECT_EQ(ash_account_refresh_token(svc, acc1, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+    EXPECT_EQ(ash_account_authenticate(svc, ref1, nullptr, nullptr, &detail), ASH_ACC_ERR_UNAUTHORIZED);
+    EXPECT_EQ(ash_account_authenticate(svc, acc1, nullptr, nullptr, &detail), ASH_ACC_OK);
+
+    char acc2[ASH_ACC_TOKEN_STR_MAX]{}, ref2[ASH_ACC_TOKEN_STR_MAX]{};
+    ASSERT_EQ(ash_account_refresh_token(svc, ref1, acc2, ref2, &detail), ASH_ACC_OK);
+
+    /* keep_signed_in=false: the refresh token lives 24 h from the last refresh */
+    clock.now_ms += ASH_ACC_REFRESH_SHORT_TTL_MS;
+    EXPECT_EQ(ash_account_refresh_token(svc, ref2, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+
+    /* Logout kills the session's refresh token too */
+    ash_acc_auth_result_t a3{};
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.71", "rot@example.com", ver, &dev, false, &a3, &detail), ASH_ACC_OK);
+    ASSERT_EQ(ash_account_logout(svc, a3.access_token, nullptr, &detail), ASH_ACC_OK);
+    EXPECT_EQ(ash_account_refresh_token(svc, a3.refresh_token, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+
+    ash_account_destroy(svc);
+}
+
 TEST(AccountDevices, ListsDevicesForbidsSelfRemoveAndRevokesTargetDevice) {
     TestClockAndOtp clock;
     ash_account_cfg_t cfg{};
