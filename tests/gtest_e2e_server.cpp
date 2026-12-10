@@ -1242,6 +1242,61 @@ TEST_F(ServerEnv, ServerKeyPinningRejectsBadKeyAndSignsReplies) {
     ash_server_destroy(srv);
 }
 
+/* A wrong 0xE3 tag is a violation strike (A1-01 §5 step 1), so a source that keeps sending one is blocked after
+ * ip_max_strikes. A right tag, and an untagged request an old client sends to a --require-key server, are not. */
+TEST_F(ServerEnv, WrongSkeyTagIsAStrikeAndRepeatedOnesBlockTheSource) {
+    uint8_t seed[ASH_ED25519_SEED_LEN], pub[ASH_ED25519_PUB_LEN];
+    ASSERT_TRUE(ash_skey_generate_seed(seed, pub));
+    uint8_t bad_seed[ASH_ED25519_SEED_LEN], bad_pub[ASH_ED25519_PUB_LEN];
+    ASSERT_TRUE(ash_skey_generate_seed(bad_seed, bad_pub));
+
+    ash_server_cfg_t cfg;
+    ash_server_cfg_defaults(&cfg);
+    cfg.bind_ip            = "127.0.0.1";
+    cfg.udp_port           = 0u;
+    cfg.has_server_key     = true;
+    cfg.require_server_key = true;
+    std::memcpy(cfg.server_seed, seed, sizeof(seed));
+    ash_server_t *srv = ash_server_create(&cfg);
+    ASSERT_NE(srv, nullptr);
+    ASSERT_TRUE(ash_server_start(srv));
+    const struct sockaddr_in sa = loopback_to(ash_server_udp_port(srv));
+    ash_sock_t c = open_blocking_udp(nullptr);
+    ASSERT_NE(c, ASH_INVALID_SOCK);
+    set_wait_ms(c, 3000u);
+
+    const uint8_t nonce[ASH_SKEY_NONCE_LEN] = { 2u, 4u, 6u, 8u, 10u, 12u, 14u, 16u };
+    /* Reply type of one NAT_TEST signed for `key` (nullptr: no tag at all); -1 when the server stays silent */
+    const auto ask = [&](const uint8_t *key) -> int {
+        uint8_t buf[512];
+        const ash_rdv1_msg_t nt = nat_test(77u, 0u, 0u);
+        const size_t n = (key != nullptr) ? ash_rdv1_build_signed_req(buf, sizeof(buf), &nt, key, nonce)
+                                          : ash_rdv1_build(buf, sizeof(buf), &nt);
+        if ((n == 0u) ||
+            ((int)sendto(c, (const char *)buf, (ash_io_len_t)n, 0, (const struct sockaddr *)&sa, sizeof(sa)) != (int)n)) {
+            return -2;
+        }
+        ash_rdv1_msg_t got;
+        return (recv_v1(c, &got) != 0u) ? (int)got.type : -1;
+    };
+
+    for (uint32_t i = 0u; i < (2u * cfg.ip_max_strikes); ++i) {
+        ASSERT_EQ(ask(nullptr), (int)ASH_RDV1_BAD_KEY) << "untagged " << i;
+    }
+    for (uint32_t i = 0u; i < (2u * cfg.ip_max_strikes); ++i) {
+        ASSERT_EQ(ask(pub), (int)ASH_RDV1_NAT_OK) << "right tag " << i;
+    }
+
+    for (uint32_t i = 0u; i < cfg.ip_max_strikes; ++i) {
+        ASSERT_EQ(ask(bad_pub), (int)ASH_RDV1_BAD_KEY) << "wrong tag " << i;
+    }
+    set_wait_ms(c, 300u);
+    EXPECT_EQ(ask(pub), -1) << "source still served after ip_max_strikes wrong tags";
+
+    ash_sock_close(c);
+    ash_server_destroy(srv);
+}
+
 namespace {
 
 bool ws_client_upgrade(ash_sock_t s, const char *extra_hdr) {
