@@ -633,3 +633,70 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
     ash_http_account_stop(http);
     ash_account_destroy(acc_svc);
 }
+
+TEST(AccountHttpAntiEnum, SendCodeResponseIsByteIdenticalForRegisteredAndUnregisteredEmailWhenSmtpIsDown) {
+    ASSERT_TRUE(ash_net_init());
+
+    struct Ctx {
+        std::atomic<uint64_t> now_ms{ 1700000000000ULL };
+        std::atomic<bool>     smtp_up{ true };
+        std::string           code;
+    } ctx;
+
+    ash_account_cfg_t acfg{};
+    ash_account_cfg_defaults(&acfg);
+    acfg.pbkdf2_iters = 1000u;
+    acfg.now_ms_fn    = [](void *c) { return static_cast<const Ctx *>(c)->now_ms.load(); };
+    acfg.send_otp_fn  = [](const char *, ash_acc_otp_purpose_t, const char *, void *c) {
+        return static_cast<const Ctx *>(c)->smtp_up.load();
+    };
+    acfg.on_otp_issued = [](const char *, ash_acc_otp_purpose_t, const char *code6, void *c) {
+        static_cast<Ctx *>(c)->code = code6 ? code6 : "";
+    };
+    acfg.user_ctx = &ctx;
+    ash_account_svc_t *acc_svc = ash_account_create(&acfg);
+    ASSERT_NE(acc_svc, nullptr);
+
+    ash_http_account_cfg_t hcfg{};
+    ash_http_account_cfg_defaults(&hcfg);
+    hcfg.port                 = 65535u;
+    hcfg.trust_loopback_proxy = true;
+    hcfg.acc_svc              = acc_svc;
+    ash_http_account_t *http = ash_http_account_start(&hcfg);
+    ASSERT_NE(http, nullptr);
+    const uint16_t port = ash_http_account_port(http);
+
+    auto send_code = [&](const char *email, const char *purpose, int ip_octet) {
+        return http_call(port, "POST", "/api/v1/account/send-code",
+                         std::string("{\"email\":\"") + email + "\",\"purpose\":\"" + purpose + "\"}",
+                         "X-Forwarded-For: 198.51.100." + std::to_string(ip_octet) + "\r\n");
+    };
+
+    ASSERT_EQ(send_code("real@example.com", "register", 1).status, 200);
+    uint8_t salt[16], ver[32], env[20];
+    std::memset(salt, 0x11u, sizeof(salt));
+    std::memset(ver, 0x22u, sizeof(ver));
+    std::memset(env, 0x44u, sizeof(env));
+    const std::string reg_json =
+        "{\"email\":\"real@example.com\",\"code\":\"" + ctx.code + "\","
+        "\"kdf\":{\"alg\":\"argon2id\",\"salt\":\"" + to_b64(salt, 16u) + "\",\"m\":32768,\"t\":6,\"p\":4},"
+        "\"auth_verifier\":\"" + to_b64(ver, 32u) + "\",\"cfg_key_envelope\":\"" + to_b64(env, 20u) + "\","
+        "\"cfg_key_epoch\":1,\"device\":{\"device_id\":\"d1\",\"device_name\":\"PC\",\"platform\":\"windows\"},\"keep_signed_in\":true}";
+    ASSERT_EQ(http_call(port, "POST", "/api/v1/account/register", reg_json).status, 200);
+
+    ctx.smtp_up = false;
+
+    int ip_octet = 10;
+    for (const char *purpose : { "register", "reset_password" }) {
+        ctx.now_ms += 65000ULL;
+        const HttpResp known   = send_code("real@example.com", purpose, ip_octet++);
+        const HttpResp unknown = send_code("ghost@example.com", purpose, ip_octet++);
+        EXPECT_EQ(known.status, 200) << purpose;
+        EXPECT_EQ(unknown.status, 200) << purpose;
+        EXPECT_EQ(known.headers, unknown.headers) << purpose;
+        EXPECT_EQ(known.body, unknown.body) << purpose;
+    }
+
+    ash_http_account_stop(http);
+    ash_account_destroy(acc_svc);
+}
