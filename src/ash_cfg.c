@@ -69,11 +69,36 @@ static bool valid_hostport_or_empty(const char *value) {
 
 static bool valid_api_or_empty(const char *value) {
     if (value[0] == '\0') return true;
-    if (strncmp(value, "https://", 8u) != 0 && strncmp(value, "http://", 7u) != 0) return false;
+    const char *authority = NULL;
+    if (strncmp(value, "https://", 8u) == 0) authority = value + 8u;
+    else if (strncmp(value, "http://", 7u) == 0) authority = value + 7u;
+    else return false;
+
     for (const unsigned char *p = (const unsigned char *)value; *p != '\0'; ++p) {
-        if (*p <= 0x20u || *p == 0x7Fu || *p == '"' || *p == '\\') return false;
+        if (*p <= 0x20u || *p > 0x7Eu || *p == '"' || *p == '\\' || *p == '#') return false;
     }
-    return true;
+
+    const char *authority_end = strpbrk(authority, "/?");
+    if (authority_end == NULL) authority_end = authority + strlen(authority);
+    const size_t authority_len = (size_t)(authority_end - authority);
+    if (authority_len == 0u || authority_len >= ASH_CFG_FIELD_MAX ||
+        memchr(authority, '@', authority_len) != NULL) {
+        return false;
+    }
+
+    const char *first_colon = memchr(authority, ':', authority_len);
+    const char *last_colon = first_colon;
+    if (last_colon != NULL) {
+        for (const char *p = first_colon + 1; p < authority_end; ++p) {
+            if (*p == ':') last_colon = p;
+        }
+    }
+    if (first_colon != last_colon && authority[0] != '[') return false;
+
+    char hostport[ASH_CFG_FIELD_MAX];
+    memcpy(hostport, authority, authority_len);
+    hostport[authority_len] = '\0';
+    return valid_hostport_or_empty(hostport);
 }
 
 static bool append_json_field(char *json, size_t cap, size_t *used, bool *first,

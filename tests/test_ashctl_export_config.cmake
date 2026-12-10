@@ -26,6 +26,12 @@ foreach(args IN ITEMS
     "export-config;--rv;rv.example.com;--rv;other.example.com"
     "export-config;--key;not-a-public-key"
     "export-config;--api;ftp://api.example.com"
+    "export-config;--api;https://"
+    "export-config;--api;https:///api"
+    "export-config;--api;https://api.example.com:0"
+    "export-config;--api;https://api.example.com:65536"
+    "export-config;--api;https://user@api.example.com"
+    "export-config;--api;https://api.example.com/#fragment"
     "export-config;--unknown;x")
   string(REPLACE ";" "|" printable "${args}")
   execute_process(COMMAND "${ASH_CTL}" ${args} RESULT_VARIABLE invalid_result
