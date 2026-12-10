@@ -226,7 +226,7 @@ ash_ctl verify-license --secret <64HEX> --token <80HEX> [--device 名称]
 | `PUT /api/v1/sync/devices/{32位十六进制 record_id}` | 请求体 `{base_version,key_epoch,client_mutation_id(≤63 字符),ciphertext_b64(≤4096 字节),deleted?}`；成功 `{"version":N,"sync_seq":N}` 并带 `ETag: "vN"` |
 | `GET` / `PUT /api/v1/sync/settings/basic`、`/advanced` | 设置密文。`PUT` 体 `{base_version,cfg_key_epoch,client_mutation_id,ciphertext_b64(≤32768 字节),schema_version?}`；从未写过时 `GET` 返回 404 `not_found` 并附 `cfg_key_epoch`、`cfg_key_envelope` |
 | `GET /api/v1/sync/secrets?since_seq=&limit=`、`PUT /api/v1/sync/secrets/{32位十六进制 id}` | 秘密条目，密文 ≤2048 字节，字段同设备记录（`PUT` 也接受 `If-Match: "vN"`） |
-| `GET` / `PUT /api/v1/sync/secrets/envelope` | 秘密信封。未配置时 `GET` 返回 404 `{"error":"not_configured","configured":false,"current_sec_key_epoch":N}`。`PUT` 体含 `sec_key_epoch`、`kdf`、`passphrase_envelope`、`recovery_envelope`、`new_sec_proof_verifier`，可选 `expected_epoch`、`items[]`（重加密后的条目）；**已经配置过信封时**还必须带 `old_sec_proof_key` 与 `sec_proof_hmac`，否则 401 `proof_invalid`。成功返回 `{"sec_key_epoch":N}` |
+| `GET` / `PUT /api/v1/sync/secrets/envelope` | 秘密信封。未配置时 `GET` 返回 404 `{"error":"not_configured","configured":false,"current_sec_key_epoch":N}`。`PUT` 体含 `sec_key_epoch`、`kdf`、`passphrase_envelope`、`recovery_envelope`、`new_sec_proof_verifier`，可选 `expected_epoch`、`items[]`（重加密后的条目）；**已经配置过信封时**还必须带 `old_sec_proof_key` 与 `sec_proof_hmac`，否则 401 `proof_invalid`（这个 proof 的性质见 §13）。成功返回 `{"sec_key_epoch":N}` |
 | `DELETE /api/v1/sync/secrets` | 请求体 `{"auth_verifier":"<账号口令校验值>"}`；清空全部秘密，`sec_key_epoch` 加 1。口令不对返回 401 `wrong_password` |
 | `POST /api/v1/sync/rotate-cfg-key` | 轮换配置密钥：`base_cfg_epoch`、`base_dev_sync_seq`、`base_basic_version`、`base_advanced_version`、`cfg_key_envelope`，可附 `basic_ciphertext_b64`、`advanced_ciphertext_b64`、`devices[]`；成功 `{"cfg_key_epoch":N}`，基线已变（含重复提交）返回 409 `stale_cursor` |
 
@@ -355,6 +355,7 @@ ash_ctl show-server-key --file /var/lib/ashdesk-server/server.key   # 公钥应�
 
 - **账号 HTTP 只绑回环**，经 TLS 反代出去。同一台机器上的任何进程，都能经回环地址发来 `X-Real-IP` / `X-Forwarded-For` 并被信任；`--trusted-proxy` 只填你自己的反代。
 - **监控口没有认证**，只绑回环；要让别的机器抓取，用防火墙限制来源或走内网。
+- **秘密信封的 proof 是“可轮换的持有者凭据”，不是挑战应答**：覆盖一个已存在的秘密信封时，客户端发 `old_sec_proof_key`（32 字节，Base64 明文）和 `sec_proof_hmac = HMAC(old_sec_proof_key, "envelope:" + 新纪元)`，服务端只存 `SHA256(key)`。key 与 HMAC 在同一个请求里，所以谁拿到这个请求（再加上该账号有效的 access token），谁就能用同一对值提交**另一个**信封——这个重放用 `fix/secrets-envelope-proof` 分支上的 `DISABLED_` 测试复现过。已接受的设计取舍：不改线上协议；挑战应答要服务端换存公钥、两端同时改协议，成本与收益不成比例。边界：每次成功的 `PUT` 都把 verifier 换成新值，所以抓到一个**已成功**的请求没用（再用旧 key 提交任何内容都是 401 `proof_invalid`）；剩下的窗口是请求没有成功到达服务端（被丢弃、断网，或因纪元不符被拒）而旧 key 仍然有效。后果限于覆盖信封，是可用性与数据丢失而不是泄露明文：攻击者放进去的是他自己的信封（含恢复信封），用户的口令和恢复码都解不开它，能否从其他已解锁的设备重新上传取决于客户端（未核对）；`DELETE /api/v1/sync/secrets` 清空秘密要账号口令的 `auth_verifier`，那是真验证。运维上就是：账号 HTTP 必须经 TLS 反代，不要在反代或回环上记录请求体和 `Authorization` 头。
 - **高级设置同步的信任扩展**：`/api/v1/sync/settings/advanced` 里放的是会话参数（会合服务器、中继、代理等）。持有配置密钥 `K_cfg` 的任一台设备都能改写它，进而让该账号下**其他设备**改连别的服务器或代理。这是端到端同步的固有性质，服务器看不到内容也无法阻止；账号里有不再信任的设备时，先删除该设备，再轮换配置密钥（`POST /api/v1/sync/rotate-cfg-key`）。
 - **`server.key`、`--cluster-key`、`--license-key` 的值是机密**：命令行参数会出现在 `ps` 里，优先用 `--*-file` 形式，并把文件权限设为 `0600`。
 - 服务端自己不做 TLS：UDP 信令 / 中继靠 Ed25519 签名加客户端端到端加密，TCP 443 是裸帧或经反代的 `wss://`；账号 HTTP 是明文，**必须**经 TLS 反代。
