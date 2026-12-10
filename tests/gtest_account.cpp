@@ -4,6 +4,7 @@
 #include "ash_common.h"
 #include "ash_crypto.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,48 @@ void test_otp_issued_cb(const char *email, ash_acc_otp_purpose_t purpose, const 
     st->last_email   = email ? email : "";
     st->last_purpose = purpose;
     st->last_code    = code6 ? code6 : "";
+}
+
+/* Controllable SMTP stand-in: delivery can fail, or block until the test releases it. */
+struct SmtpProbe {
+    std::atomic<uint64_t> now_ms{ 1700000000000ULL };
+    std::atomic<bool>     smtp_up{ true };
+    std::atomic<bool>     hold{ false };
+    std::atomic<bool>     release{ false };
+    std::atomic<int>      entered{ 0 };
+    std::atomic<int>      finished{ 0 };
+    std::string           last_code;
+};
+
+uint64_t probe_now_ms(void *ctx) {
+    return static_cast<const SmtpProbe *>(ctx)->now_ms.load();
+}
+
+void probe_otp_issued(const char *, ash_acc_otp_purpose_t, const char *code6, void *ctx) {
+    static_cast<SmtpProbe *>(ctx)->last_code = code6 ? code6 : "";
+}
+
+bool probe_send_otp(const char *, ash_acc_otp_purpose_t, const char *, void *ctx) {
+    auto *p = static_cast<SmtpProbe *>(ctx);
+    p->entered++;
+    bool ok = p->smtp_up.load();
+    if (p->hold.load()) {
+        for (int i = 0; (i < 300) && !p->release.load(); ++i) {
+            ash_sleep_ms(10u);
+        }
+        ok = ok && p->release.load();
+    }
+    p->finished++;
+    return ok;
+}
+
+template <typename Pred>
+bool wait_until(Pred pred, int timeout_ms = 3000) {
+    for (int waited = 0; waited < timeout_ms; waited += 5) {
+        if (pred()) return true;
+        ash_sleep_ms(5u);
+    }
+    return pred();
 }
 
 ash_acc_kdf_t make_valid_kdf(uint8_t salt_seed = 0x11u) {
@@ -274,6 +317,130 @@ TEST(AccountAntiEnum, PreloginFakeSaltAndSendCodeDoNotLeakExistence) {
                                     ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
               ASH_ACC_ERR_INVALID_EMAIL);
 
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, SendCodeResultIsIdenticalForRegisteredAndUnregisteredEmailWhenSmtpIsDown) {
+    SmtpProbe probe;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.1", "real@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_kdf_t kdf = make_valid_kdf();
+    uint8_t verifier[ASH_ACC_VERIFIER_LEN];
+    std::memset(verifier, 0x22u, sizeof(verifier));
+    const uint8_t env[16] = { 1u, 2u, 3u, 4u };
+    const ash_acc_device_input_t dev = make_dev("dev-a", "Workstation", "123456789", "windows");
+    ash_acc_auth_result_t auth{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.1", "real@example.com", probe.last_code.c_str(),
+                                   &kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+
+    probe.smtp_up = false;
+
+    const ash_acc_otp_purpose_t purposes[] = { ASH_ACC_PURPOSE_REGISTER, ASH_ACC_PURPOSE_RESET_PASSWORD };
+    for (const ash_acc_otp_purpose_t purpose : purposes) {
+        probe.now_ms += 65000ULL;
+        uint32_t cd_known = 0u, ttl_known = 0u, cd_unknown = 0u, ttl_unknown = 0u;
+        ash_acc_err_detail_t d_known{}, d_unknown{};
+        const ash_acc_err_t e_known = ash_account_send_code(svc, "198.51.100.2", "real@example.com",
+                                                            purpose, &cd_known, &ttl_known, &d_known);
+        const ash_acc_err_t e_unknown = ash_account_send_code(svc, "198.51.100.3", "ghost@example.com",
+                                                              purpose, &cd_unknown, &ttl_unknown, &d_unknown);
+        EXPECT_EQ(e_known, ASH_ACC_OK) << "purpose=" << static_cast<int>(purpose);
+        EXPECT_EQ(e_unknown, ASH_ACC_OK) << "purpose=" << static_cast<int>(purpose);
+        EXPECT_EQ(cd_known, cd_unknown);
+        EXPECT_EQ(ttl_known, ttl_unknown);
+        EXPECT_EQ(d_known.code, d_unknown.code);
+        EXPECT_EQ(d_known.remaining_attempts, d_unknown.remaining_attempts);
+        EXPECT_EQ(d_known.retry_after_sec, d_unknown.retry_after_sec);
+    }
+
+    /* Delivery is attempted only for real targets: the initial registration plus one per purpose afterwards. */
+    EXPECT_TRUE(wait_until([&] { return probe.entered.load() == 3; }));
+    uint64_t mail_failed = 0ULL;
+    EXPECT_TRUE(wait_until([&] {
+        ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+        return mail_failed == 2ULL;
+    }));
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, SendCodeReturnsWithoutWaitingForSmtpDelivery) {
+    SmtpProbe probe;
+    probe.hold = true;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.1", "slow@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    /* The caller got its answer while delivery is still blocked: latency is independent of the SMTP round trip. */
+    EXPECT_EQ(probe.finished.load(), 0);
+
+    probe.release = true;
+    EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 1; }));
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, FullDeliveryQueueDropsAndCountsInsteadOfFailingTheRequest) {
+    SmtpProbe probe;
+    probe.hold = true;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    auto send_to = [&](int i) {
+        const std::string ip    = "198.51.100." + std::to_string(i);
+        const std::string email = "u" + std::to_string(i) + "@example.com";
+        return ash_account_send_code(svc, ip.c_str(), email.c_str(),
+                                     ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail);
+    };
+
+    /* One job is in flight (blocked), then the 64-slot queue fills; the next request is dropped, not rejected. */
+    ASSERT_EQ(send_to(1), ASH_ACC_OK);
+    ASSERT_TRUE(wait_until([&] { return probe.entered.load() == 1; }));
+    for (int i = 2; i <= 65; ++i) {
+        ASSERT_EQ(send_to(i), ASH_ACC_OK) << i;
+    }
+    EXPECT_EQ(send_to(66), ASH_ACC_OK);
+
+    uint64_t mail_failed = 0ULL;
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+    EXPECT_EQ(mail_failed, 1ULL);
+
+    probe.release = true;
+    EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 65; }));
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+    EXPECT_EQ(mail_failed, 1ULL);
     ash_account_destroy(svc);
 }
 

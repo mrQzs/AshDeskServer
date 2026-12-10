@@ -30,6 +30,7 @@
 #define ACC_TICKET_CAP     2048u
 #define ACC_IP_RL_CAP      4096u
 #define ACC_EMAIL_RL_CAP   4096u
+#define ACC_MAIL_QUEUE_CAP   64u
 
 #define ACC_SEND_IP_MAX      5u
 #define ACC_SEND_IP_WIN_MS   (10ULL * 60ULL * 1000ULL)
@@ -139,6 +140,12 @@ typedef struct {
     uint64_t backoff_until_ms;
 } ash_acc_email_rl_t;
 
+typedef struct {
+    char                  email[ASH_ACC_EMAIL_MAX];
+    ash_acc_otp_purpose_t purpose;
+    char                  code6[8];
+} ash_acc_mail_job_t;
+
 struct ash_account_svc_s {
     ash_account_cfg_t cfg;
     char              db_path[1024];
@@ -146,6 +153,15 @@ struct ash_account_svc_s {
 
     ash_mutex_t       persist_mu;
     ash_mutex_t       mu;
+
+    ash_mutex_t       mail_mu;
+    ash_cond_t        mail_cond;
+    ash_thread_t      mail_thread;
+    bool              mail_started;
+    bool              mail_stop;
+    ash_acc_mail_job_t mail_q[ACC_MAIL_QUEUE_CAP];
+    uint32_t          mail_head;
+    uint32_t          mail_count;
 
     uint8_t           sip_key[16];
     uint8_t           prelogin_secret[16];
@@ -174,6 +190,7 @@ struct ash_account_svc_s {
 
     ash_atomic_u64    auth_failures_total;
     ash_atomic_u64    rate_limited_total;
+    ash_atomic_u64    mail_failed_total;
 };
 
 /* ---------------- Generic helpers ---------------- */
@@ -1452,6 +1469,32 @@ static ash_acc_err_t lookup_token_locked(ash_account_svc_t *svc,
 
 /* ---------------- Public lifecycle & helpers ---------------- */
 
+/* Delivery runs off the request path so the send-code reply never depends on the SMTP round trip or its outcome. */
+static void mail_worker(void *arg) {
+    ash_account_svc_t *svc = (ash_account_svc_t *)arg;
+    ash_mutex_lock(&svc->mail_mu);
+    for (;;) {
+        while ((svc->mail_count == 0u) && !svc->mail_stop) {
+            ash_cond_wait(&svc->mail_cond, &svc->mail_mu);
+        }
+        if (svc->mail_stop) break;
+
+        ash_acc_mail_job_t *slot = &svc->mail_q[svc->mail_head];
+        ash_acc_mail_job_t  job  = *slot;
+        ash_secure_zero(slot, sizeof(*slot));
+        svc->mail_head = (svc->mail_head + 1u) % ACC_MAIL_QUEUE_CAP;
+        svc->mail_count--;
+        ash_mutex_unlock(&svc->mail_mu);
+
+        if (!svc->cfg.send_otp_fn(job.email, job.purpose, job.code6, svc->cfg.user_ctx)) {
+            ash_atomic_inc(&svc->mail_failed_total);
+        }
+        ash_secure_zero(&job, sizeof(job));
+        ash_mutex_lock(&svc->mail_mu);
+    }
+    ash_mutex_unlock(&svc->mail_mu);
+}
+
 void ash_account_cfg_defaults(ash_account_cfg_t *cfg) {
     if (cfg == NULL) return;
     memset(cfg, 0, sizeof(*cfg));
@@ -1502,6 +1545,8 @@ ash_account_svc_t *ash_account_create(const ash_account_cfg_t *cfg) {
 
     ash_mutex_init(&svc->persist_mu);
     ash_mutex_init(&svc->mu);
+    ash_mutex_init(&svc->mail_mu);
+    ash_cond_init(&svc->mail_cond);
     svc->last_soft_flush_ms = svc_now_ms(svc);
 
     if (!load_existing_db(svc)) {
@@ -1509,11 +1554,31 @@ ash_account_svc_t *ash_account_create(const ash_account_cfg_t *cfg) {
         return NULL;
     }
 
+    if (cfg->send_otp_fn != NULL) {
+        if (!ash_thread_start(&svc->mail_thread, mail_worker, svc, -1)) {
+            ash_account_destroy(svc);
+            return NULL;
+        }
+        svc->mail_started = true;
+    }
+
     return svc;
 }
 
 void ash_account_destroy(ash_account_svc_t *svc) {
     if (svc == NULL) return;
+
+    /* Queued but undelivered codes are dropped; the in-flight delivery is awaited. */
+    if (svc->mail_started) {
+        ash_mutex_lock(&svc->mail_mu);
+        svc->mail_stop = true;
+        ash_cond_signal(&svc->mail_cond);
+        ash_mutex_unlock(&svc->mail_mu);
+        ash_thread_join(&svc->mail_thread);
+    }
+    ash_secure_zero(svc->mail_q, sizeof(svc->mail_q));
+    ash_cond_destroy(&svc->mail_cond);
+    ash_mutex_destroy(&svc->mail_mu);
 
     bool need_flush = false;
     ash_mutex_lock(&svc->mu);
@@ -1774,10 +1839,6 @@ ash_acc_err_t ash_account_send_code(ash_account_svc_t *svc,
     bool is_decoy = (purpose == ASH_ACC_PURPOSE_REGISTER) ? exists : !exists;
     should_send_mail = !is_decoy;
 
-    uint64_t prev_last_send_ms = (em_rl != NULL) ? em_rl->last_send_ms : 0ULL;
-    uint32_t prev_day_count = (em_rl != NULL) ? em_rl->day_send_count : 0u;
-    uint32_t prev_ip_count = (ip_rl != NULL) ? ip_rl->send_count : 0u;
-
     if (ip_rl != NULL) ip_rl->send_count++;
     if (em_rl != NULL) {
         em_rl->last_send_ms = now_ms;
@@ -1802,33 +1863,21 @@ ash_acc_err_t ash_account_send_code(ash_account_svc_t *svc,
     }
     ash_mutex_unlock(&svc->mu);
 
+    /* Only real targets are delivered, so neither the delivery outcome nor its latency may reach the caller or
+     * the rate-limit state (no 503, no cooldown rollback): either would reveal whether the mailbox is registered. */
     if (should_send_mail && (svc->cfg.send_otp_fn != NULL)) {
-        if (!svc->cfg.send_otp_fn(norm, purpose, code6, svc->cfg.user_ctx)) {
-            /* Fail closed & roll back OTP + cooldown so user can retry when SMTP recovers */
-            ash_mutex_lock(&svc->mu);
-            for (uint32_t i = 0u; i < ACC_OTP_CAP; ++i) {
-                ash_acc_otp_t *o = &svc->otps[i];
-                if (o->active && (o->email_hash == eh) && (o->purpose == purpose) &&
-                    (o->created_ms == now_ms)) {
-                    o->active = false;
-                    ash_secure_zero(o->otp_hmac, sizeof(o->otp_hmac));
-                    break;
-                }
-            }
-            ash_acc_email_rl_t *er2 = get_email_rl(svc, eh, now_ms);
-            if (er2 != NULL) {
-                er2->last_send_ms = prev_last_send_ms;
-                er2->day_send_count = prev_day_count;
-            }
-            ash_acc_ip_rl_t *ir2 = get_ip_rl(svc, client_ip, now_ms);
-            if (ir2 != NULL) {
-                ir2->send_count = prev_ip_count;
-            }
-            ash_mutex_unlock(&svc->mu);
-            ash_secure_zero(code6, sizeof(code6));
-            set_detail(detail, ASH_ACC_ERR_MAIL_UNAVAILABLE, -1, 0u);
-            return ASH_ACC_ERR_MAIL_UNAVAILABLE;
+        ash_mutex_lock(&svc->mail_mu);
+        if (svc->mail_count < ACC_MAIL_QUEUE_CAP) {
+            ash_acc_mail_job_t *job = &svc->mail_q[(svc->mail_head + svc->mail_count) % ACC_MAIL_QUEUE_CAP];
+            snprintf(job->email, sizeof(job->email), "%s", norm);
+            job->purpose = purpose;
+            memcpy(job->code6, code6, sizeof(job->code6));
+            svc->mail_count++;
+            ash_cond_signal(&svc->mail_cond);
+        } else {
+            ash_atomic_inc(&svc->mail_failed_total);
         }
+        ash_mutex_unlock(&svc->mail_mu);
     }
 
     if (should_send_mail && (svc->cfg.on_otp_issued != NULL)) {
@@ -2733,7 +2782,8 @@ ash_acc_err_t ash_account_remove_device(ash_account_svc_t *svc,
 void ash_account_get_metrics(ash_account_svc_t *svc,
                              uint64_t *out_users_total,
                              uint64_t *out_auth_failures_total,
-                             uint64_t *out_rate_limited_total) {
+                             uint64_t *out_rate_limited_total,
+                             uint64_t *out_mail_failed_total) {
     if (svc == NULL) return;
     if (out_users_total != NULL) {
         ash_mutex_lock(&svc->mu);
@@ -2745,6 +2795,9 @@ void ash_account_get_metrics(ash_account_svc_t *svc,
     }
     if (out_rate_limited_total != NULL) {
         *out_rate_limited_total = ash_atomic_load(&svc->rate_limited_total);
+    }
+    if (out_mail_failed_total != NULL) {
+        *out_mail_failed_total = ash_atomic_load(&svc->mail_failed_total);
     }
 }
 

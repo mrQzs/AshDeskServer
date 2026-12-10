@@ -366,6 +366,46 @@ void ash_mutex_unlock(ash_mutex_t *m) {
 #endif
 }
 
+void ash_cond_init(ash_cond_t *c) {
+#ifdef _WIN32
+    InitializeConditionVariable(&c->cv);
+#else
+    pthread_cond_init(&c->cv, NULL);
+#endif
+}
+
+void ash_cond_destroy(ash_cond_t *c) {
+#ifdef _WIN32
+    (void)c;
+#else
+    pthread_cond_destroy(&c->cv);
+#endif
+}
+
+void ash_cond_wait(ash_cond_t *c, ash_mutex_t *m) {
+#ifdef _WIN32
+    (void)SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+#else
+    pthread_cond_wait(&c->cv, &m->mu);
+#endif
+}
+
+void ash_cond_signal(ash_cond_t *c) {
+#ifdef _WIN32
+    WakeConditionVariable(&c->cv);
+#else
+    pthread_cond_signal(&c->cv);
+#endif
+}
+
+void ash_cond_broadcast(ash_cond_t *c) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&c->cv);
+#else
+    pthread_cond_broadcast(&c->cv);
+#endif
+}
+
 #ifdef _WIN32
 static unsigned __stdcall win_thread_entry(void *p) {
     ash_thread_t *t = (ash_thread_t *)p;

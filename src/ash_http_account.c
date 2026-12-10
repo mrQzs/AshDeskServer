@@ -25,56 +25,6 @@
 #define JSON_MAX_DEPTH        16u
 #define JSON_MAX_NODES        16384u
 
-/* ---------------- Cross-platform condition variable ---------------- */
-
-typedef struct {
-#ifdef _WIN32
-    CONDITION_VARIABLE cv;
-#else
-    pthread_cond_t cv;
-#endif
-} ash_cond_t;
-
-static void cond_init(ash_cond_t *c) {
-#ifdef _WIN32
-    InitializeConditionVariable(&c->cv);
-#else
-    pthread_cond_init(&c->cv, NULL);
-#endif
-}
-
-static void cond_destroy(ash_cond_t *c) {
-#ifdef _WIN32
-    (void)c;
-#else
-    pthread_cond_destroy(&c->cv);
-#endif
-}
-
-static void cond_wait(ash_cond_t *c, ash_mutex_t *m) {
-#ifdef _WIN32
-    (void)SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
-#else
-    pthread_cond_wait(&c->cv, &m->mu);
-#endif
-}
-
-static void cond_signal(ash_cond_t *c) {
-#ifdef _WIN32
-    WakeConditionVariable(&c->cv);
-#else
-    pthread_cond_signal(&c->cv);
-#endif
-}
-
-static void cond_broadcast(ash_cond_t *c) {
-#ifdef _WIN32
-    WakeAllConditionVariable(&c->cv);
-#else
-    pthread_cond_broadcast(&c->cv);
-#endif
-}
-
 /* ---------------- HTTP Server State ---------------- */
 
 struct ash_http_account_s {
@@ -2652,7 +2602,7 @@ static void worker_thread_fn(void *arg) {
     for (;;) {
         ash_mutex_lock(&srv->q_mu);
         while ((srv->q_count == 0u) && !srv->stopping) {
-            cond_wait(&srv->q_cond, &srv->q_mu);
+            ash_cond_wait(&srv->q_cond, &srv->q_mu);
         }
         if ((srv->q_count == 0u) && srv->stopping) {
             ash_mutex_unlock(&srv->q_mu);
@@ -2713,7 +2663,7 @@ static void accept_thread_fn(void *arg) {
                     srv->q_peers[srv->q_tail] = peer;
                     srv->q_tail = (srv->q_tail + 1u) % HTTP_QUEUE_CAP;
                     srv->q_count++;
-                    cond_signal(&srv->q_cond);
+                    ash_cond_signal(&srv->q_cond);
                     ash_mutex_unlock(&srv->q_mu);
                 }
             }
@@ -2757,7 +2707,7 @@ ash_http_account_t *ash_http_account_start(const ash_http_account_cfg_t *cfg) {
     srv->bound_port = ash_sock_bound_port(srv->listen_fd);
 
     ash_mutex_init(&srv->q_mu);
-    cond_init(&srv->q_cond);
+    ash_cond_init(&srv->q_cond);
 
     for (uint32_t i = 0u; i < HTTP_WORKERS; ++i) {
         if (!ash_thread_start(&srv->worker_threads[i], worker_thread_fn, srv, -1)) {
@@ -2779,7 +2729,7 @@ void ash_http_account_stop(ash_http_account_t *srv) {
     if (srv == NULL) return;
     ash_mutex_lock(&srv->q_mu);
     srv->stopping = true;
-    cond_broadcast(&srv->q_cond);
+    ash_cond_broadcast(&srv->q_cond);
     ash_mutex_unlock(&srv->q_mu);
 
     if (srv->accept_started) {
@@ -2802,7 +2752,7 @@ void ash_http_account_stop(ash_http_account_t *srv) {
         srv->listen_fd = ASH_INVALID_SOCK;
     }
 
-    cond_destroy(&srv->q_cond);
+    ash_cond_destroy(&srv->q_cond);
     ash_mutex_destroy(&srv->q_mu);
     free(srv);
 }
