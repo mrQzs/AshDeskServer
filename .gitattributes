@@ -1,4 +1,6 @@
 * text=auto
+# Golden vectors are shared byte-for-byte with other repositories: always LF
+tests/golden/*.golden text eol=lf
 *.sh text eol=lf
 *.py text eol=lf
 *.bat text eol=crlf

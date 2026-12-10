@@ -43,6 +43,7 @@ if(ASH_FUZZ)
 endif()
 
 add_library(ash_core STATIC
+  src/ash_cfg.c
   src/ash_platform.c
   src/ash_crypto.c
   src/ash_wire.c
@@ -91,6 +92,16 @@ if(ASH_FUZZ)
   target_compile_options(fuzz_http_account PRIVATE "$<$<COMPILE_LANGUAGE:C>:${ASH_WARN}>")
   target_link_options(fuzz_http_account PRIVATE -fsanitize=fuzzer)
 endif()
+
+add_executable(test_ashcfg_golden tests/test_ashcfg_golden.c)
+target_link_libraries(test_ashcfg_golden PRIVATE ash_core)
+target_compile_options(test_ashcfg_golden PRIVATE "$<$<COMPILE_LANGUAGE:C>:${ASH_WARN}>")
+target_compile_definitions(test_ashcfg_golden PRIVATE "ASHCFG_GOLDEN_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/ashcfg1.golden\"")
+add_test(NAME test_ashcfg_golden COMMAND test_ashcfg_golden)
+add_test(NAME test_ashctl_export_config
+  COMMAND ${CMAKE_COMMAND}
+    "-DASH_CTL=$<TARGET_FILE:ash_ctl>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ashctl_export_config.cmake")
 
 set(ASH_HAVE_GTEST OFF)
 if(WIN32)

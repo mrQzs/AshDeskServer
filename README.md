@@ -98,6 +98,15 @@ bash tools/verify_all.sh
 ./ash_ctl gen-server-key --out /var/lib/ashdesk-server/server.key
 ./ash_ctl show-server-key --file /var/lib/ashdesk-server/server.key
 ```
+
+Generate an `ashcfg1_...` configuration-sharing string for AshDesk clients:
+
+```sh
+./ash_ctl export-config --rv rv.example.com:44200 --relay relay.example.com:44201 \
+  --key 'BASE64_SERVER_PUBLIC_KEY' --api https://api.example.com:8443
+```
+
+`--rv`, `--relay`, `--key`, and `--api` are optional individually, but at least one must be supplied. An explicitly empty value clears that field. Invalid values or repeated options are rejected.
 现有 `AshDesk` 被控端与主控端可直接连接：
 ```bash
 # 被控端（Host）
