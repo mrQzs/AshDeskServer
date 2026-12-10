@@ -7,6 +7,8 @@
 
 ---
 
+> **运维**：端口、systemd、反向代理、验证码邮件、账号与同步 HTTP 接口、监控、备份与排障见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+
 ## 核心架构特性
 
 ### 1. 极致性能、低内存与超高并发
