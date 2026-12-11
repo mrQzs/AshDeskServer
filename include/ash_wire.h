@@ -410,7 +410,8 @@ int ash_tcp_frame_decode(ash_tcp_frame_mode_t *inout_mode,
                          bool *out_need_http_101);
 
 /* RFC 6455 HTTP Upgrade parser + Sec-WebSocket-Accept response generator (A2-01).
- * Returns >0 consumed bytes if valid WebSocket upgrade, 0 if incomplete, -1 if not WS or invalid. */
+ * Returns >0 consumed bytes if valid WebSocket upgrade, 0 if incomplete, -1 if not WS or invalid.
+ * opt_real_ip: rightmost X-Forwarded-For hop, else X-Real-IP; the caller applies it only for a trusted proxy peer. */
 int ash_ws_accept_handshake(const uint8_t *in, size_t in_len,
                             char *out_101, size_t out_cap,
                             ash_ep_t *opt_real_ip);

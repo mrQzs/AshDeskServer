@@ -1,0 +1,24 @@
+# ashcfg1 golden vectors, v1. UTF-8, LF, tab-separated; '#' starts a comment line.
+# The same bytes are kept in AshDeskServer, AshDeskEngine and AshDesk (tests/golden/ashcfg1.golden).
+# '~' = field absent; an empty column = field present and empty.
+# Canonical JSON: compact, key order rv, relay, key, api; key = unpadded standard Base64 of 32 bytes; payload = Base64URL without padding.
+#
+# ENC <rv> <relay> <key> <api> <ashcfg1 string>   encoder output for the input must equal the string; decoding the string must give back the input
+# NOENC <rv> <relay> <key> <api>                  encoder must refuse the input
+# NODEC <ashcfg1 string>                          decoder must reject the string
+ENC	rv.example.com:44200	relay.example.com:44201	+zBlms8EOW6j2A1Cd6zhFkuAteofVIm+8yhdksf8MWY	https://api.example.com:8443	ashcfg1_eyJydiI6InJ2LmV4YW1wbGUuY29tOjQ0MjAwIiwicmVsYXkiOiJyZWxheS5leGFtcGxlLmNvbTo0NDIwMSIsImtleSI6Iit6QmxtczhFT1c2ajJBMUNkNnpoRmt1QXRlb2ZWSW0rOHloZGtzZjhNV1kiLCJhcGkiOiJodHRwczovL2FwaS5leGFtcGxlLmNvbTo4NDQzIn0
+ENC	rv.example.com	~	~	~	ashcfg1_eyJydiI6InJ2LmV4YW1wbGUuY29tIn0
+ENC	[2001:db8::1]:44200	203.0.113.7:44201	~	~	ashcfg1_eyJydiI6IlsyMDAxOmRiODo6MV06NDQyMDAiLCJyZWxheSI6IjIwMy4wLjExMy43OjQ0MjAxIn0
+ENC		~		~	ashcfg1_eyJydiI6IiIsImtleSI6IiJ9
+ENC	~	~	+zBlms8EOW6j2A1Cd6zhFkuAteofVIm+8yhdksf8MWY	~	ashcfg1_eyJrZXkiOiIrekJsbXM4RU9XNmoyQTFDZDZ6aEZrdUF0ZW9mVkltKzh5aGRrc2Y4TVdZIn0
+ENC	~	~	+zBlms8EOW6j2A1Cd6zhFkuAteofVIm+8yhdksf8MWY=	~	ashcfg1_eyJrZXkiOiIrekJsbXM4RU9XNmoyQTFDZDZ6aEZrdUF0ZW9mVkltKzh5aGRrc2Y4TVdZIn0
+ENC	~	~	~	http://10.0.0.5:8080/api	ashcfg1_eyJhcGkiOiJodHRwOi8vMTAuMC4wLjU6ODA4MC9hcGkifQ
+NOENC	a"b.example.com:44200	~	~	~
+NOENC	~	"relay.example.com:44201	~	~
+NOENC	rv.example.com:0	~	~	~
+NOENC	~	~	not-a-public-key	~
+NOENC	~	~	~	ftp://api.example.com
+NODEC	ashcfg1_eyJydiI6ImFcImIuZXhhbXBsZS5jb206NDQyMDAifQ
+NODEC	ashcfg1_eyJyZWxheSI6ImFcImIuZXhhbXBsZS5jb206NDQyMDEifQ
+NODEC	ashcfg1_eyJydiI6InJ2LmV4YW1wbGUuY29tIiwicHJveHkiOiIxMjcuMC4wLjE6MTA4MCJ9
+NODEC	ashcfg1_eyJydiI6InJ2LmV4YW1wbGUuY29tOjQ0MjAwIiwicmVsYXkiOiJyZWxheS5leGFtcGxlLmNvbTo0NDIwMSIsImtleSI6Iit6QmxtczhFT1c2ajJBMUNkNnpoRmt1QXRlb2ZWSW0rOHloZGtzZjhNV1kiLCJhcGkiOiJodHRwczovL2FwaS5leGFtcGxlLmNvbTo4NDQz
