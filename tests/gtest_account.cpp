@@ -371,7 +371,7 @@ TEST(AccountAntiEnum, SendCodeResultIsIdenticalForRegisteredAndUnregisteredEmail
     EXPECT_TRUE(wait_until([&] { return probe.entered.load() == 3; }));
     uint64_t mail_failed = 0ULL;
     EXPECT_TRUE(wait_until([&] {
-        ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+        ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed, nullptr, nullptr);
         return mail_failed == 2ULL;
     }));
     ash_account_destroy(svc);
@@ -434,12 +434,12 @@ TEST(AccountAntiEnum, FullDeliveryQueueDropsAndCountsInsteadOfFailingTheRequest)
     EXPECT_EQ(send_to(66), ASH_ACC_OK);
 
     uint64_t mail_failed = 0ULL;
-    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed, nullptr, nullptr);
     EXPECT_EQ(mail_failed, 1ULL);
 
     probe.release = true;
     EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 65; }));
-    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed);
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed, nullptr, nullptr);
     EXPECT_EQ(mail_failed, 1ULL);
     ash_account_destroy(svc);
 }

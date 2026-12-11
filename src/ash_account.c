@@ -191,6 +191,8 @@ struct ash_account_svc_s {
     ash_atomic_u64    auth_failures_total;
     ash_atomic_u64    rate_limited_total;
     ash_atomic_u64    mail_failed_total;
+    ash_atomic_u64    db_bytes;
+    ash_atomic_u64    persist_failures_total;
 };
 
 /* ---------------- Generic helpers ---------------- */
@@ -2783,7 +2785,9 @@ void ash_account_get_metrics(ash_account_svc_t *svc,
                              uint64_t *out_users_total,
                              uint64_t *out_auth_failures_total,
                              uint64_t *out_rate_limited_total,
-                             uint64_t *out_mail_failed_total) {
+                             uint64_t *out_mail_failed_total,
+                             uint64_t *out_db_bytes,
+                             uint64_t *out_persist_failures_total) {
     if (svc == NULL) return;
     if (out_users_total != NULL) {
         ash_mutex_lock(&svc->mu);
@@ -2798,6 +2802,12 @@ void ash_account_get_metrics(ash_account_svc_t *svc,
     }
     if (out_mail_failed_total != NULL) {
         *out_mail_failed_total = ash_atomic_load(&svc->mail_failed_total);
+    }
+    if (out_db_bytes != NULL) {
+        *out_db_bytes = ash_atomic_load(&svc->db_bytes);
+    }
+    if (out_persist_failures_total != NULL) {
+        *out_persist_failures_total = ash_atomic_load(&svc->persist_failures_total);
     }
 }
 
