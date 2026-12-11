@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -578,6 +579,8 @@ TEST(AccountHttpEndpoints, AllTwelveRestRoutesAndMetaTermsPrivacyMetricsWorkEndT
     EXPECT_EQ(r_met.status, 200);
     EXPECT_NE(r_met.body.find("ash_account_users_total 1"), std::string::npos);
     EXPECT_NE(r_met.body.find("ash_account_auth_failures_total 2"), std::string::npos);
+    EXPECT_NE(r_met.body.find("\nash_account_persist_failures_total 0\n"), std::string::npos);
+    EXPECT_TRUE(std::regex_search(r_met.body, std::regex("\nash_account_db_bytes [1-9][0-9]*\n"))) << r_met.body;
 
     ash_server_destroy(srv);
     smtp.stop();
