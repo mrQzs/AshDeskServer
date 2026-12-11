@@ -191,6 +191,7 @@ struct ash_account_svc_s {
     ash_atomic_u64    auth_failures_total;
     ash_atomic_u64    rate_limited_total;
     ash_atomic_u64    mail_failed_total;
+    /* Size of the snapshot file as last loaded or written: a refused or failed write leaves the old value. */
     ash_atomic_u64    db_bytes;
     ash_atomic_u64    persist_failures_total;
 };
@@ -1037,6 +1038,7 @@ static bool load_existing_db(ash_account_svc_t *svc) {
     bool ok = deserialize_snapshot(svc, buf, sz);
     ash_secure_zero(buf, sz);
     free(buf);
+    if (ok) ash_atomic_store(&svc->db_bytes, (uint64_t)sz);
     return ok;
 }
 
@@ -1067,11 +1069,13 @@ static bool persist_snapshot(ash_account_svc_t *svc, bool force_disk) {
     if (ok) {
         refused = (buf.len > svc->cfg.max_db_bytes);
         ok = !refused && write_atomic_file(svc->db_path, buf.data, buf.len);
+        if (ok) ash_atomic_store(&svc->db_bytes, (uint64_t)buf.len);
         if (buf.data != NULL) {
             ash_secure_zero(buf.data, buf.len);
             free(buf.data);
         }
     }
+    if (!ok) ash_atomic_inc(&svc->persist_failures_total);
 
     if (ok || refused) {
         ash_mutex_lock(&svc->mu);
