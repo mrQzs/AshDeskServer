@@ -284,14 +284,19 @@ curl -s $A/api/v1/account/devices -H "Authorization: Bearer $TOKEN"
 - `GET /healthz` → `{"status":"ok","mode":"all"}`。
 - 其他任何路径返回 Prometheus 文本（`text/plain; version=0.0.4`，`Connection: close`）。
 
-共 21 个指标：
+共 24 个指标：
 
 | 类型 | 指标 |
 |---|---|
-| gauge | `ash_online_hosts`、`ash_healthy_relay_nodes`、`ash_active_relay_sessions`、`ash_active_tcp_connections`、`ash_account_users_total`、`ash_process_rss_bytes` |
-| counter | `ash_signaling_registrations_total`、`ash_signaling_auth_failures_total`、`ash_signaling_lookups_total`、`ash_signaling_notfound_total`、`ash_relay_forwarded_packets_total`、`ash_relay_forwarded_bytes_total`、`ash_relay_dropped_auth_total`、`ash_relay_dropped_qos_total`、`ash_relay_stateless_hydrated_total`、`ash_guard_dropped_rate_total`、`ash_guard_dropped_penalty_total`、`ash_tcp_backpressure_drops_total`、`ash_account_auth_failures_total`、`ash_account_rate_limited_total`、`ash_process_cpu_seconds_total` |
+| gauge | `ash_online_hosts`、`ash_healthy_relay_nodes`、`ash_active_relay_sessions`、`ash_active_tcp_connections`、`ash_account_users_total`、`ash_account_db_bytes`、`ash_process_rss_bytes` |
+| counter | `ash_signaling_registrations_total`、`ash_signaling_auth_failures_total`、`ash_signaling_lookups_total`、`ash_signaling_notfound_total`、`ash_relay_forwarded_packets_total`、`ash_relay_forwarded_bytes_total`、`ash_relay_dropped_auth_total`、`ash_relay_dropped_qos_total`、`ash_relay_stateless_hydrated_total`、`ash_guard_dropped_rate_total`、`ash_guard_dropped_penalty_total`、`ash_tcp_backpressure_drops_total`、`ash_account_auth_failures_total`、`ash_account_rate_limited_total`、`ash_account_mail_failed_total`、`ash_account_persist_failures_total`、`ash_process_cpu_seconds_total` |
 
 指标只有 `# TYPE` 行，没有 `# HELP`。值得告警的几个：`ash_account_auth_failures_total` / `ash_account_rate_limited_total` 突增（撞库）、`ash_signaling_auth_failures_total`、`ash_guard_dropped_*`（被限频丢包）、`ash_tcp_backpressure_drops_total`、`ash_process_rss_bytes`。
+
+账号库：
+
+- `ash_account_persist_failures_total` 涨了：`accounts.db` 没写进去（磁盘满、没有写权限，或库超过 256 MiB 上限被拒写）。上次写成功之后的改动只在内存里，服务重启就没了；同步数据这类请求先回了 200、过约 1 秒才写盘，这个计数是它们写失败的唯一迹象。写不进磁盘时后台每 0.25 秒重试一次、每次加一；超上限被拒的不重试，下一次改动再试。
+- `ash_account_db_bytes` 是 `accounts.db` 现在的大小（启动时读到的，或最后一次写成功的）。接近 268435456（256 MiB）就要处理，到了上限之后的改动都写不进去。
 
 Prometheus 抓取示例（通用写法，未接真实 Prometheus 验证）：
 

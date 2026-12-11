@@ -429,7 +429,9 @@ void ash_account_get_metrics(ash_account_svc_t *svc,
                              uint64_t *out_users_total,
                              uint64_t *out_auth_failures_total,
                              uint64_t *out_rate_limited_total,
-                             uint64_t *out_mail_failed_total);
+                             uint64_t *out_mail_failed_total,
+                             uint64_t *out_db_bytes,
+                             uint64_t *out_persist_failures_total);
 
 size_t ash_account_memory_bytes(ash_account_svc_t *svc);
 
