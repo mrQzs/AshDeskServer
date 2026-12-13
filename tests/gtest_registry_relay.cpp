@@ -553,7 +553,9 @@ TEST(RelayCluster, ListRelaysKeepsLiveSharedPoolNodesInIdOrder) {
         h.node_id  = id;
         h.tier_max = tier_max;
         h.pool_id  = pool;
-        if (udp != nullptr) EXPECT_TRUE(ash_ep_parse(udp, 0u, &h.public_udp));
+        if (udp != nullptr) {
+            EXPECT_TRUE(ash_ep_parse(udp, 0u, &h.public_udp));
+        }
         ash_registry_upsert_node(&reg, &h, at_us);
     };
     const uint64_t t = 100000000ULL;
