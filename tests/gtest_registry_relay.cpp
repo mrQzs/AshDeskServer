@@ -535,3 +535,61 @@ TEST(RegistryAndAuth, WolRegChecksOnlineOriginAndDisableClearsVerifier) {
 
     ash_registry_destroy(&reg);
 }
+
+/* Relay cluster (12-13): RELAYS answers list the live shared-pool nodes that can carry the session's tier, in node id
+ * order (both endpoints of a session must get the same list), without the asking server itself or duplicates */
+TEST(RelayCluster, ListRelaysKeepsLiveSharedPoolNodesInIdOrder) {
+    ash_registry_cfg_t cfg;
+    std::memset(&cfg, 0, sizeof(cfg));
+    cfg.allow_v1_unauth = true;
+    cfg.host_ttl_us     = 60000000ULL;
+    cfg.node_ttl_us     = 15000000ULL;
+    ash_registry_t reg;
+    ASSERT_TRUE(ash_registry_init(&reg, 64u, &cfg));
+
+    const auto hb = [&](uint32_t id, const char *udp, uint8_t tier_max, uint16_t pool, uint64_t at_us) {
+        ash_msg_node_hb_t h;
+        std::memset(&h, 0, sizeof(h));
+        h.node_id  = id;
+        h.tier_max = tier_max;
+        h.pool_id  = pool;
+        if (udp != nullptr) EXPECT_TRUE(ash_ep_parse(udp, 0u, &h.public_udp));
+        ash_registry_upsert_node(&reg, &h, at_us);
+    };
+    const uint64_t t = 100000000ULL;
+    hb(9u, "203.0.113.9:44200", 3u, 0u, t);
+    hb(2u, "198.51.100.2:44200", 3u, 0u, t);
+    hb(5u, "192.0.2.5:5000", 0u, 0u, t);           /* free tier only */
+    hb(7u, "192.0.2.7:44200", 3u, 12u, t);         /* dedicated enterprise pool: never in the shared list */
+    hb(8u, nullptr, 3u, 0u, t);                    /* no usable UDP endpoint */
+    hb(4u, "0.0.0.0:44200", 3u, 0u, t);            /* address not known */
+    hb(6u, "198.51.100.2:44200", 3u, 0u, t);       /* same endpoint as node 2 */
+    hb(3u, "192.0.2.3:44200", 3u, 0u, t - 20000000ULL);   /* last heard 20 s ago: past the 15 s ttl */
+
+    ash_ep_t out[8];
+    std::memset(out, 0, sizeof(out));
+    ASSERT_EQ(ash_registry_list_relays(&reg, 0u, t + 1000ULL, nullptr, out, 8u), 3u);
+    ash_ep_t want;
+    ASSERT_TRUE(ash_ep_parse("198.51.100.2:44200", 0u, &want));
+    EXPECT_TRUE(ash_ep_eq(&out[0], &want));
+    ASSERT_TRUE(ash_ep_parse("192.0.2.5:5000", 0u, &want));
+    EXPECT_TRUE(ash_ep_eq(&out[1], &want));
+    ASSERT_TRUE(ash_ep_parse("203.0.113.9:44200", 0u, &want));
+    EXPECT_TRUE(ash_ep_eq(&out[2], &want));
+    EXPECT_EQ(out[0].proto, 17u);
+
+    /* a VIP (tier 2) session: the free-only node 5 cannot carry it */
+    ASSERT_EQ(ash_registry_list_relays(&reg, 2u, t + 1000ULL, nullptr, out, 8u), 2u);
+    ASSERT_TRUE(ash_ep_parse("203.0.113.9:44200", 0u, &want));
+    EXPECT_TRUE(ash_ep_eq(&out[1], &want));
+    /* the asking server's own endpoint is left out; cap cuts the tail */
+    ash_ep_t self;
+    ASSERT_TRUE(ash_ep_parse("198.51.100.2:44200", 0u, &self));
+    ASSERT_EQ(ash_registry_list_relays(&reg, 0u, t + 1000ULL, &self, out, 1u), 1u);
+    ASSERT_TRUE(ash_ep_parse("192.0.2.5:5000", 0u, &want));
+    EXPECT_TRUE(ash_ep_eq(&out[0], &want));
+    /* every node goes quiet: nothing is listed */
+    EXPECT_EQ(ash_registry_list_relays(&reg, 0u, t + 16000000ULL, nullptr, out, 8u), 0u);
+    EXPECT_EQ(ash_registry_list_relays(&reg, 0u, t, nullptr, nullptr, 8u), 0u);
+    ash_registry_destroy(&reg);
+}

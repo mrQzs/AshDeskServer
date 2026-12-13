@@ -439,7 +439,53 @@ static bool rdv1_is_client_request(uint8_t t) {
            (t == (uint8_t)ASH_RDV1_NAT_TEST) ||
            (t == (uint8_t)ASH_RDV1_PRESENCE) ||
            (t == (uint8_t)ASH_RDV1_WOL_REG) ||
-           (t == (uint8_t)ASH_RDV1_WOL_REQ);
+           (t == (uint8_t)ASH_RDV1_WOL_REQ) ||
+           (t == (uint8_t)ASH_RDV1_RELAYS_REQ);
+}
+
+/* An endpoint whose address is not set (fam 0) or all zeros (0.0.0.0 / ::) */
+static bool ep_ip_unset(const ash_ep_t *ep) {
+    if ((ep->fam != 4u) && (ep->fam != 6u)) return true;
+    size_t len = (ep->fam == 4u) ? 4u : 16u;
+    for (size_t i = 0u; i < len; ++i) {
+        if (ep->ip[i] != 0u) return false;
+    }
+    return true;
+}
+
+/* RELAYS_REQ (relay cluster, 12-13): which other relay nodes of the cluster can carry this session. Only an endpoint
+ * holding one of the session's tokens may ask (they come from the cluster key). The answer is cut until it is no
+ * longer than the request, so the server is no amplifier even for a spoofed source. */
+static void handle_relays_req(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t *txq,
+                              uint64_t tcp_conn_id, const ash_ep_t *from, size_t req_len,
+                              const ash_rdv1_msg_t *m1, uint64_t now_us) {
+    uint32_t th = 0u, tc = 0u;
+    if ((m1->sess == 0u) || ((m1->sess & 0x80000000u) != 0u) || (m1->tok == 0u)) {
+        ash_ip_guard_add_strike(&srv->guard, from, now_us);
+        return;
+    }
+    ash_derive_sess_tokens(srv->cfg.cluster_secret, m1->sess, &th, &tc);
+    if ((m1->tok != th) && (m1->tok != tc)) {
+        ash_ip_guard_add_strike(&srv->guard, from, now_us);
+        return;
+    }
+    ash_rdv1_msg_t rr;
+    memset(&rr, 0, sizeof(rr));
+    rr.type = (uint8_t)ASH_RDV1_RELAYS;
+    rr.req  = m1->req;
+    rr.sess = m1->sess;
+    const ash_ep_t *self = ep_ip_unset(&srv->cfg.public_udp_ep) ? NULL : &srv->cfg.public_udp_ep;
+    rr.ncand = (uint8_t)ash_registry_list_relays(&srv->registry, (uint8_t)((m1->sess >> 29u) & 3u), now_us, self,
+                                                 rr.cand, ASH_MAX_RELAY_PEERS);
+    const bool sign = (m1->has_skey_req != 0u) && srv->has_server_key;
+    uint8_t rsp[512];
+    size_t rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &rr, sign, m1->skey_nonce);
+    while ((rr.ncand > 0u) && ((rl == 0u) || (rl > req_len))) {
+        rr.ncand--;
+        rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &rr, sign, m1->skey_nonce);
+    }
+    if ((rl == 0u) || (rl > req_len)) return;
+    send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
 }
 
 static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t *txq,
@@ -587,19 +633,30 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
             return;
         }
+        /* A relay node started without --public-udp announces only its port: take the address it sends from */
+        if (ep_ip_unset(&hb.public_udp) && (hb.public_udp.port != 0u) && (tcp_conn_id == 0ULL) && !ep_ip_unset(from)) {
+            const uint16_t port = hb.public_udp.port;
+            hb.public_udp       = *from;
+            hb.public_udp.port  = port;
+            hb.public_udp.proto = 17u;
+        }
         ash_registry_upsert_node(&srv->registry, &hb, now_us);
         return;
     }
 
-    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 0x20..0x24 + BAD_KEY 0x25) */
+    /* 3. v1 Compatible Protocol (adp_rdv types 1..13 + WoL 0x20..0x24 + BAD_KEY 0x25 + RELAYS 0x26..0x27) */
     if (((mtype >= (uint8_t)ASH_RDV1_REG) && (mtype <= (uint8_t)ASH_RDV1_REG_TAKEN)) ||
-        ((mtype >= (uint8_t)ASH_RDV1_WOL_REG) && (mtype <= (uint8_t)ASH_RDV1_BAD_KEY))) {
+        ((mtype >= (uint8_t)ASH_RDV1_WOL_REG) && (mtype <= (uint8_t)ASH_RDV1_RELAYS))) {
         ash_rdv1_msg_t m1;
         if (!ash_rdv1_parse(pkt, len, &m1)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
             return;
         }
         if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1)) {
+            return;
+        }
+        if (m1.type == (uint8_t)ASH_RDV1_RELAYS_REQ) {
+            handle_relays_req(srv, udp_fd, txq, tcp_conn_id, from, len, &m1, now_us);
             return;
         }
         if (m1.type == (uint8_t)ASH_RDV1_PRESENCE) {
@@ -662,6 +719,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             if ((m1.host_flags & ASH_HF_WOL_OK) != 0u) {
                 ok1.host_flags = (uint8_t)ASH_SRVF_WOL;
             }
+            ok1.host_flags |= (uint8_t)ASH_SRVF_RELAYS;   /* answers RELAYS_REQ (relay cluster, 12-13) */
             const bool sign_ok = (m1.has_skey_req != 0u) && srv->has_server_key;
             size_t rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &ok1, sign_ok, m1.skey_nonce);
             if ((ok1.host_flags != 0u) && ((rl == 0u) || (!sign_ok && (rl > len)))) {
@@ -1726,6 +1784,12 @@ static void maint_loop(void *arg) {
             hb.public_tcp      = srv->cfg.public_tcp_ep;
             if ((hb.public_udp.port == 0u) && (srv->bound_udp_port != 0u)) {
                 hb.public_udp.port = srv->bound_udp_port;
+            }
+            if ((hb.public_udp.fam == 0u) && (hb.public_udp.port != 0u)) {
+                /* No --public-udp: announce 0.0.0.0 with the port (an unset endpoint would drop the port on the wire);
+                 * the ID server fills in the address it hears this heartbeat from */
+                hb.public_udp.fam   = 4u;
+                hb.public_udp.proto = 17u;
             }
             if ((hb.public_tcp.port == 0u) && (srv->bound_tcp_port != 0u)) {
                 hb.public_tcp.port = srv->bound_tcp_port;

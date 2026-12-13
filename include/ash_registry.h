@@ -183,6 +183,15 @@ bool ash_registry_select_relay(ash_registry_t *reg,
                                uint64_t now_us,
                                ash_ep_t *out_udp,
                                ash_ep_t *out_tcp);
+/* Relay cluster (12-13): the public UDP endpoints of live shared-pool relay nodes that can carry a session of this tier,
+ * at most cap of them, in node id order. A node without a usable UDP endpoint and any endpoint equal to skip (the
+ * asking server's own, when it knows it) are left out. Returns how many were written. */
+size_t ash_registry_list_relays(ash_registry_t *reg,
+                                uint8_t tier,
+                                uint64_t now_us,
+                                const ash_ep_t *skip,
+                                ash_ep_t *out,
+                                size_t cap);
 
 /* NAT traversal & commercial tier policy helpers */
 ash_punch_strategy_t ash_decide_punch_strategy(const ash_host_entry_t *host,

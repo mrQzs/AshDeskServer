@@ -1459,3 +1459,194 @@ TEST_F(ServerEnv, WebSocketToUdpAndWebSocketToWebSocketRelay) {
     ash_sock_close(h_ws);
     ash_server_destroy(srv);
 }
+
+/* Relay cluster (12-13): an all-in-one server tells an endpoint holding one of a session's tokens which other relay
+ * nodes of its cluster exist, and those nodes carry that very session: the tokens come from the shared cluster key,
+ * so a node hydrates the session from its first relay packet. Node B announces its address; node C only its port
+ * (the ID server takes the address its heartbeat comes from). Bad tokens get no answer; answers never outgrow requests. */
+TEST_F(ServerEnv, V1RelayClusterListsOtherNodesThatCarryTheSameSession) {
+    uint8_t cluster_secret[32];
+    std::memset(cluster_secret, 0x5A, sizeof(cluster_secret));
+
+    ash_server_cfg_t a_cfg;
+    ash_server_cfg_defaults(&a_cfg);
+    a_cfg.bind_ip  = "127.0.0.1";
+    a_cfg.udp_port = 0u;
+    std::memcpy(a_cfg.cluster_secret, cluster_secret, 32u);
+    ash_server_t *a = ash_server_create(&a_cfg);
+    ASSERT_NE(a, nullptr);
+    ASSERT_TRUE(ash_server_start(a));
+
+    ash_server_t *nodes[2] = { nullptr, nullptr };
+    for (int i = 0; i < 2; ++i) {
+        ash_server_cfg_t c;
+        ash_server_cfg_defaults(&c);
+        c.mode     = ASH_MODE_RELAY;
+        c.bind_ip  = "127.0.0.1";
+        c.udp_port = 0u;
+        c.node_id  = (i == 0) ? 20u : 30u;
+        std::memcpy(c.cluster_secret, cluster_secret, 32u);
+        c.upstream_id_ep.fam   = 4u;
+        c.upstream_id_ep.proto = 17u;
+        c.upstream_id_ep.port  = ash_server_udp_port(a);
+        c.upstream_id_ep.ip[0] = 127u; c.upstream_id_ep.ip[3] = 1u;
+        if (i == 0) {
+            c.public_udp_ep.fam = 4u; c.public_udp_ep.proto = 17u;
+            c.public_udp_ep.ip[0] = 127u; c.public_udp_ep.ip[3] = 1u;
+        }
+        nodes[i] = ash_server_create(&c);
+        ASSERT_NE(nodes[i], nullptr);
+        ASSERT_TRUE(ash_server_start(nodes[i]));
+    }
+    char mtext[2048];
+    for (int w = 0; w < 50; ++w) {
+        ash_server_format_metrics(a, mtext, sizeof(mtext));
+        if (std::strstr(mtext, "ash_healthy_relay_nodes 2") != nullptr) break;
+        ash_sleep_ms(30u);
+    }
+    ash_server_format_metrics(a, mtext, sizeof(mtext));
+    ASSERT_NE(std::strstr(mtext, "ash_healthy_relay_nodes 2"), nullptr);
+
+    const auto sa_of = [](uint16_t port) {
+        struct sockaddr_in sa;
+        std::memset(&sa, 0, sizeof(sa));
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port        = htons(port);
+        return sa;
+    };
+    const struct sockaddr_in a_sa = sa_of(ash_server_udp_port(a));
+    const struct sockaddr_in b_sa = sa_of(ash_server_udp_port(nodes[0]));
+    ash_sock_t h_sock = open_blocking_udp(nullptr);
+    ash_sock_t c_sock = open_blocking_udp(nullptr);
+    ASSERT_NE(h_sock, ASH_INVALID_SOCK);
+    ASSERT_NE(c_sock, ASH_INVALID_SOCK);
+    uint8_t buf[512], rx[512];
+    const auto send_raw = [&](ash_sock_t s, const struct sockaddr_in &to, const uint8_t *b, size_t len) {
+        return len > 0u && (int)sendto(s, (const char *)b, (ash_io_len_t)len, 0, (const struct sockaddr *)&to, sizeof(to)) == (int)len;
+    };
+    const auto send_msg = [&](ash_sock_t s, const ash_rdv1_msg_t &m) {
+        return send_raw(s, a_sa, buf, ash_rdv1_build(buf, sizeof(buf), &m));
+    };
+    const auto receive = [&](ash_sock_t s) { return (int)recvfrom(s, (char *)rx, (ash_io_len_t)sizeof(rx), 0, nullptr, nullptr); };
+
+    ash_rdv1_msg_t reg, got;
+    std::memset(&reg, 0, sizeof(reg));
+    reg.type       = ASH_RDV1_REG;
+    reg.host_flags = ASH_HF_DTLS_READY | ASH_HF_CAP_OK;
+    std::strcpy(reg.name, "relay-cluster-host");
+    reg.ncand = 1u;
+    ASSERT_TRUE(ash_ep_parse("192.168.50.10:44100", 0u, &reg.cand[0]));
+    ASSERT_TRUE(send_msg(h_sock, reg));
+    int r = receive(h_sock);
+    ASSERT_GT(r, 0);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    ASSERT_EQ(got.type, ASH_RDV1_REG_OK);
+    EXPECT_NE((uint32_t)(got.host_flags & ASH_SRVF_RELAYS), 0u);   /* a host learns that the server answers RELAYS_REQ */
+    EXPECT_EQ((uint32_t)(got.host_flags & ASH_SRVF_WOL), 0u);
+
+    ash_rdv1_msg_t lk;
+    std::memset(&lk, 0, sizeof(lk));
+    lk.type = ASH_RDV1_LOOKUP;
+    lk.req  = 0x0BADCAFEu;
+    std::strcpy(lk.name, "relay-cluster-host");
+    ASSERT_TRUE(send_msg(c_sock, lk));
+    r = receive(c_sock);
+    ASSERT_GT(r, 0);
+    ash_rdv1_msg_t conn;
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &conn));
+    ASSERT_EQ(conn.type, ASH_RDV1_CONN);
+    r = receive(h_sock);
+    ASSERT_GT(r, 0);
+    ash_rdv1_msg_t inc;
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &inc));
+    ASSERT_EQ(inc.type, ASH_RDV1_INCOMING);
+    ASSERT_EQ(inc.sess, conn.sess);
+
+    /* the client asks with its token and a padded request: both nodes, in node id order */
+    ash_rdv1_msg_t rq;
+    std::memset(&rq, 0, sizeof(rq));
+    rq.type    = ASH_RDV1_RELAYS_REQ;
+    rq.req     = 0x5EED0001u;
+    rq.sess    = conn.sess;
+    rq.tok     = conn.tok;
+    rq.pad_len = 120u;
+    const size_t rq_len = ash_rdv1_build(buf, sizeof(buf), &rq);
+    ASSERT_TRUE(send_msg(c_sock, rq));
+    r = receive(c_sock);
+    ASSERT_GT(r, 0);
+    EXPECT_LE((size_t)r, rq_len);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    ASSERT_EQ(got.type, ASH_RDV1_RELAYS);
+    EXPECT_EQ(got.req, rq.req);
+    EXPECT_EQ(got.sess, conn.sess);
+    EXPECT_EQ(got.tok, 0u);
+    ASSERT_EQ(got.ncand, 2u);
+    EXPECT_EQ(got.cand[0].port, ash_server_udp_port(nodes[0]));
+    EXPECT_EQ(got.cand[1].port, ash_server_udp_port(nodes[1]));
+    EXPECT_EQ(got.cand[1].fam, 4u);                     /* node C's address comes from its heartbeat's source */
+    EXPECT_EQ(got.cand[1].ip[0], 127u);
+    EXPECT_EQ(got.cand[1].ip[3], 1u);
+
+    /* the host asks with its own token: the same list */
+    rq.req = 0x5EED0002u;
+    rq.tok = inc.tok;
+    ASSERT_TRUE(send_msg(h_sock, rq));
+    r = receive(h_sock);
+    ASSERT_GT(r, 0);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    ASSERT_EQ(got.type, ASH_RDV1_RELAYS);
+    ASSERT_EQ(got.ncand, 2u);
+    EXPECT_EQ(got.cand[0].port, ash_server_udp_port(nodes[0]));
+
+    /* an unpadded request gets the list cut until the answer is no longer than the request: here, empty */
+    rq.req     = 0x5EED0003u;
+    rq.pad_len = 0u;
+    ASSERT_TRUE(send_msg(h_sock, rq));
+    r = receive(h_sock);
+    ASSERT_EQ(r, 15);
+    ASSERT_TRUE(ash_rdv1_parse(rx, (size_t)r, &got));
+    ASSERT_EQ(got.type, ASH_RDV1_RELAYS);
+    EXPECT_EQ(got.req, 0x5EED0003u);
+    EXPECT_EQ(got.ncand, 0u);
+
+    /* no token of this session: no answer */
+    rq.req     = 0x5EED0004u;
+    rq.pad_len = 120u;
+    rq.tok     = conn.tok ^ 0x10u;
+    ASSERT_TRUE(send_msg(c_sock, rq));
+    EXPECT_LE(receive(c_sock), 0);
+
+    /* the session through node B: the host's first packet hydrates it there (nothing to forward yet), the client's goes
+     * to the host, the host's answer to the client; the token is zeroed on the way as on any relay */
+    const char *h1 = "HOST-PRIMES-NODE-B", *c1 = "CLIENT-OVER-NODE-B", *h2 = "HOST-ANSWERS-OVER-B";
+    ASSERT_TRUE(send_raw(h_sock, b_sa, buf, ash_relay_wrap(buf, sizeof(buf), inc.sess, inc.tok, (const uint8_t *)h1, std::strlen(h1))));
+    ash_sleep_ms(50u);
+    size_t n = ash_relay_wrap(buf, sizeof(buf), conn.sess, conn.tok, (const uint8_t *)c1, std::strlen(c1));
+    ASSERT_TRUE(send_raw(c_sock, b_sa, buf, n));
+    r = receive(h_sock);
+    ASSERT_EQ(r, (int)n);
+    uint32_t rs = 0u, rt = 99u;
+    size_t pl = ash_relay_unwrap(rx, (size_t)r, &rs, &rt);
+    EXPECT_EQ(rs, conn.sess);
+    EXPECT_EQ(rt, 0u);
+    ASSERT_EQ(pl, std::strlen(c1));
+    EXPECT_EQ(std::memcmp(rx + ASH_RELAY_HDR_BYTES, c1, pl), 0);
+    n = ash_relay_wrap(buf, sizeof(buf), inc.sess, inc.tok, (const uint8_t *)h2, std::strlen(h2));
+    ASSERT_TRUE(send_raw(h_sock, b_sa, buf, n));
+    r = receive(c_sock);
+    ASSERT_EQ(r, (int)n);
+    pl = ash_relay_unwrap(rx, (size_t)r, &rs, &rt);
+    ASSERT_EQ(pl, std::strlen(h2));
+    EXPECT_EQ(std::memcmp(rx + ASH_RELAY_HDR_BYTES, h2, pl), 0);
+    /* a forged token on node B goes nowhere */
+    n = ash_relay_wrap(buf, sizeof(buf), conn.sess, conn.tok ^ 0x10u, (const uint8_t *)c1, std::strlen(c1));
+    ASSERT_TRUE(send_raw(c_sock, b_sa, buf, n));
+    EXPECT_LE(receive(h_sock), 0);
+
+    ash_sock_close(c_sock);
+    ash_sock_close(h_sock);
+    ash_server_destroy(nodes[1]);
+    ash_server_destroy(nodes[0]);
+    ash_server_destroy(a);
+}

@@ -800,6 +800,54 @@ bool ash_registry_select_relay(ash_registry_t *reg,
     return ok;
 }
 
+static bool relay_ep_usable(const ash_ep_t *ep) {
+    if (((ep->fam != 4u) && (ep->fam != 6u)) || (ep->port == 0u)) return false;
+    size_t len = (ep->fam == 4u) ? 4u : 16u;
+    for (size_t i = 0u; i < len; ++i) {
+        if (ep->ip[i] != 0u) return true;
+    }
+    return false;
+}
+
+size_t ash_registry_list_relays(ash_registry_t *reg,
+                                uint8_t tier,
+                                uint64_t now_us,
+                                const ash_ep_t *skip,
+                                ash_ep_t *out,
+                                size_t cap) {
+    if ((reg == NULL) || (out == NULL) || (cap == 0u)) return 0u;
+    uint32_t ids[ASH_MAX_RELAY_NODES];
+    ash_ep_t eps[ASH_MAX_RELAY_NODES];
+    size_t n = 0u;
+    ash_mutex_lock(&reg->nodes_mu);
+    for (size_t i = 0u; i < ASH_MAX_RELAY_NODES; ++i) {
+        const ash_relay_node_t *nd = &reg->nodes[i];
+        if (!nd->used || (nd->pool_id != 0u) || (nd->tier_max < tier)) continue;
+        if ((now_us > nd->last_seen_us) && ((now_us - nd->last_seen_us) >= reg->cfg.node_ttl_us)) continue;
+        if (!relay_ep_usable(&nd->public_udp)) continue;
+        if ((skip != NULL) && ash_ep_eq(&nd->public_udp, skip)) continue;
+        bool dup = false;
+        for (size_t k = 0u; k < n; ++k) {
+            if (ash_ep_eq(&eps[k], &nd->public_udp)) dup = true;
+        }
+        if (dup) continue;
+        size_t at = n;                                  /* insertion sort by node id: the same list for both endpoints */
+        while ((at > 0u) && (ids[at - 1u] > nd->node_id)) {
+            ids[at] = ids[at - 1u];
+            eps[at] = eps[at - 1u];
+            --at;
+        }
+        ids[at] = nd->node_id;
+        eps[at] = nd->public_udp;
+        eps[at].proto = 17u;
+        ++n;
+    }
+    ash_mutex_unlock(&reg->nodes_mu);
+    if (n > cap) n = cap;
+    memcpy(out, eps, n * sizeof(eps[0]));
+    return n;
+}
+
 static bool has_private_cand(const ash_ep_t *cands, uint8_t n) {
     for (uint8_t i = 0u; i < n; ++i) {
         if (ash_ep_is_private(&cands[i])) return true;
