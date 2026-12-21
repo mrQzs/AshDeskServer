@@ -444,7 +444,7 @@ static bool rdv1_is_client_request(uint8_t t) {
 
 static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t *txq,
                             uint64_t tcp_conn_id, const ash_ep_t *from,
-                            const uint8_t *pkt, const ash_rdv1_msg_t *m1) {
+                            const uint8_t *pkt, const ash_rdv1_msg_t *m1, uint64_t now_us) {
     if (!rdv1_is_client_request(m1->type)) return true;
     if (m1->has_skey_req != 0u) {
         bool ok = false;
@@ -455,6 +455,8 @@ static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t 
             ash_secure_zero(expected, sizeof(expected));
         }
         if (!ok) {
+            /* A wrong tag is a violation; a missing one below is not (an old client talking to a --require-key server) */
+            ash_ip_guard_add_strike(&srv->guard, from, now_us);
             ash_rdv1_msg_t bk;
             memset(&bk, 0, sizeof(bk));
             bk.type = (uint8_t)ASH_RDV1_BAD_KEY;
@@ -563,7 +565,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
             return;
         }
-        if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1)) {
+        if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1, now_us)) {
             return;
         }
         /* Main-port half of the test; NAT_PEER is only sent for the probe-port half */
@@ -599,7 +601,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
             return;
         }
-        if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1)) {
+        if (!rdv1_check_skey(srv, udp_fd, txq, tcp_conn_id, from, pkt, &m1, now_us)) {
             return;
         }
         if (m1.type == (uint8_t)ASH_RDV1_PRESENCE) {
@@ -1071,7 +1073,7 @@ static void drain_udp_probe(ash_worker_t *w, ash_udp_txq_t *txq) {
             udp_txq_push(w->probe_fd, txq, &from, rsp, rl);
         } else if (ash_rdv1_parse(buf, (size_t)r, &m1)) {
             if (srv->has_registry && (m1.type == (uint8_t)ASH_RDV1_REG)) {
-                if (!rdv1_check_skey(srv, w->probe_fd, txq, 0ULL, &from, buf, &m1)) {
+                if (!rdv1_check_skey(srv, w->probe_fd, txq, 0ULL, &from, buf, &m1, now_us)) {
                     continue;
                 }
                 /* Also support sending v1 REG to secondary port to inspect NAT mapping */
@@ -1084,7 +1086,7 @@ static void drain_udp_probe(ash_worker_t *w, ash_udp_txq_t *txq) {
                 send_v1_msg(srv, w->probe_fd, txq, 0ULL, &from, &ok1,
                             m1.has_skey_req != 0u, m1.skey_nonce);
             } else if (m1.type == (uint8_t)ASH_RDV1_NAT_TEST) {
-                if (!rdv1_check_skey(srv, w->probe_fd, txq, 0ULL, &from, buf, &m1)) {
+                if (!rdv1_check_skey(srv, w->probe_fd, txq, 0ULL, &from, buf, &m1, now_us)) {
                     continue;
                 }
                 ash_rdv1_msg_t ok;
@@ -1570,8 +1572,12 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
     uint64_t acc_users = 0ULL;
     uint64_t acc_auth_fail = 0ULL;
     uint64_t acc_rate_lim = 0ULL;
+    uint64_t acc_mail_failed = 0ULL;
+    uint64_t acc_db_bytes = 0ULL;
+    uint64_t acc_persist_fail = 0ULL;
     if (srv->acc_svc != NULL) {
-        ash_account_get_metrics(srv->acc_svc, &acc_users, &acc_auth_fail, &acc_rate_lim);
+        ash_account_get_metrics(srv->acc_svc, &acc_users, &acc_auth_fail, &acc_rate_lim, &acc_mail_failed,
+                                &acc_db_bytes, &acc_persist_fail);
     }
 
     int n = snprintf(buf, cap,
@@ -1613,6 +1619,12 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
         "ash_account_auth_failures_total %llu\n"
         "# TYPE ash_account_rate_limited_total counter\n"
         "ash_account_rate_limited_total %llu\n"
+        "# TYPE ash_account_mail_failed_total counter\n"
+        "ash_account_mail_failed_total %llu\n"
+        "# TYPE ash_account_db_bytes gauge\n"
+        "ash_account_db_bytes %llu\n"
+        "# TYPE ash_account_persist_failures_total counter\n"
+        "ash_account_persist_failures_total %llu\n"
         "# TYPE ash_process_rss_bytes gauge\n"
         "ash_process_rss_bytes %llu\n"
         "# TYPE ash_process_cpu_seconds_total counter\n"
@@ -1634,6 +1646,9 @@ size_t ash_server_format_metrics(ash_server_t *srv, char *buf, size_t cap) {
         (unsigned long long)acc_users,
         (unsigned long long)acc_auth_fail,
         (unsigned long long)acc_rate_lim,
+        (unsigned long long)acc_mail_failed,
+        (unsigned long long)acc_db_bytes,
+        (unsigned long long)acc_persist_fail,
         (unsigned long long)rss,
         cpu_s
     );

@@ -19,6 +19,7 @@ typedef struct {
     ash_account_svc_t *acc_svc;              /* Non-owning pointer; must outlive ash_http_account_t */
     const char        *terms_url;            /* Optional; defaults to "/terms" */
     const char        *privacy_url;          /* Optional; defaults to "/privacy" */
+    uint32_t           request_deadline_ms;  /* Whole-request read deadline (headers + body); 0 = 30000 */
 } ash_http_account_cfg_t;
 
 typedef struct ash_http_account_s ash_http_account_t;
@@ -32,7 +33,8 @@ uint16_t            ash_http_account_port(const ash_http_account_t *srv);
 /* Variable-length Base64 decoder (standard or URL-safe, optional '=' padding). */
 bool ash_http_base64_decode(const char *str, uint8_t *out, size_t cap, size_t *out_len);
 
-/* Resolves client IP honoring X-Forwarded-For / X-Real-IP ONLY when peer is trusted_proxy or loopback. */
+/* Resolves client IP ONLY when peer is trusted_proxy or loopback: the rightmost untrusted X-Forwarded-For hop (the
+ * one the nearest proxy appended), else X-Real-IP, else the peer itself. */
 void ash_http_account_resolve_client_ip(const ash_ep_t *peer,
                                         const ash_ep_t *trusted_proxy,
                                         bool trust_loopback,

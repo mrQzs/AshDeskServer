@@ -21,58 +21,9 @@
 #define HTTP_QUEUE_CAP        256u
 #define HTTP_MAX_HEADER_BYTES 16384u
 #define HTTP_IO_TIMEOUT_MS    10000u
+#define HTTP_REQUEST_DEADLINE_MS 30000u
 #define JSON_MAX_DEPTH        16u
 #define JSON_MAX_NODES        16384u
-
-/* ---------------- Cross-platform condition variable ---------------- */
-
-typedef struct {
-#ifdef _WIN32
-    CONDITION_VARIABLE cv;
-#else
-    pthread_cond_t cv;
-#endif
-} ash_cond_t;
-
-static void cond_init(ash_cond_t *c) {
-#ifdef _WIN32
-    InitializeConditionVariable(&c->cv);
-#else
-    pthread_cond_init(&c->cv, NULL);
-#endif
-}
-
-static void cond_destroy(ash_cond_t *c) {
-#ifdef _WIN32
-    (void)c;
-#else
-    pthread_cond_destroy(&c->cv);
-#endif
-}
-
-static void cond_wait(ash_cond_t *c, ash_mutex_t *m) {
-#ifdef _WIN32
-    (void)SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
-#else
-    pthread_cond_wait(&c->cv, &m->mu);
-#endif
-}
-
-static void cond_signal(ash_cond_t *c) {
-#ifdef _WIN32
-    WakeConditionVariable(&c->cv);
-#else
-    pthread_cond_signal(&c->cv);
-#endif
-}
-
-static void cond_broadcast(ash_cond_t *c) {
-#ifdef _WIN32
-    WakeAllConditionVariable(&c->cv);
-#else
-    pthread_cond_broadcast(&c->cv);
-#endif
-}
 
 /* ---------------- HTTP Server State ---------------- */
 
@@ -937,25 +888,8 @@ void ash_http_account_resolve_client_ip(const ash_ep_t *peer,
     bool trusted = is_trusted_proxy_ep(peer, trusted_proxy, trust_loopback);
 
     if (trusted) {
-        /* Prefer X-Real-IP first (matching ash_wire.c) */
-        if ((xreal != NULL) && (xreal[0] != '\0')) {
-            const char *xr = xreal;
-            while (*xr == ' ') ++xr;
-            size_t rlen = strlen(xr);
-            while ((rlen > 0u) && (xr[rlen - 1u] == ' ')) --rlen;
-            if ((rlen > 0u) && (rlen < 64u)) {
-                char ip_buf[64];
-                memcpy(ip_buf, xr, rlen);
-                ip_buf[rlen] = '\0';
-                ash_ep_t parsed;
-                if (ash_ep_parse(ip_buf, 1u, &parsed)) {
-                    ep_ip_only_str(&parsed, out, cap);
-                    return;
-                }
-            }
-        }
-
-        /* Otherwise walk X-Forwarded-For rightmost-to-leftmost, skipping trusted proxy hops */
+        /* Only the hop the nearest proxy appended to the right of X-Forwarded-For is trustworthy; everything to its
+         * left, and X-Real-IP unless the proxy overwrote it, is whatever the client sent. */
         if ((xff != NULL) && (xff[0] != '\0')) {
             size_t xlen = strlen(xff);
             size_t end = xlen;
@@ -971,26 +905,41 @@ void ash_http_account_resolve_client_ip(const ash_ep_t *peer,
                 while ((s < e) && (xff[s] == ' ')) ++s;
                 while ((e > s) && (xff[e - 1u] == ' ')) --e;
                 size_t tlen = e - s;
-                if ((tlen > 0u) && (tlen < 64u)) {
-                    char ip_buf[64];
-                    memcpy(ip_buf, xff + s, tlen);
-                    ip_buf[tlen] = '\0';
-                    ash_ep_t parsed;
-                    if (ash_ep_parse(ip_buf, 1u, &parsed)) {
-                        if (!is_trusted_proxy_ep(&parsed, trusted_proxy, trust_loopback)) {
-                            ep_ip_only_str(&parsed, out, cap);
-                            return;
-                        }
-                        fallback_ep = parsed;
-                        has_fallback = true;
-                    }
+                char ip_buf[64];
+                ash_ep_t parsed;
+                if ((tlen == 0u) || (tlen >= sizeof(ip_buf))) break;
+                memcpy(ip_buf, xff + s, tlen);
+                ip_buf[tlen] = '\0';
+                if (!ash_ep_parse(ip_buf, 1u, &parsed)) break;
+                if (!is_trusted_proxy_ep(&parsed, trusted_proxy, trust_loopback)) {
+                    ep_ip_only_str(&parsed, out, cap);
+                    return;
                 }
+                fallback_ep = parsed;
+                has_fallback = true;
                 if (comma == 0u) break;
                 end = comma - 1u;
             }
             if (has_fallback) {
                 ep_ip_only_str(&fallback_ep, out, cap);
                 return;
+            }
+        }
+
+        if ((xreal != NULL) && (xreal[0] != '\0')) {
+            const char *xr = xreal;
+            while (*xr == ' ') ++xr;
+            size_t rlen = strlen(xr);
+            while ((rlen > 0u) && (xr[rlen - 1u] == ' ')) --rlen;
+            if ((rlen > 0u) && (rlen < 64u)) {
+                char ip_buf[64];
+                memcpy(ip_buf, xr, rlen);
+                ip_buf[rlen] = '\0';
+                ash_ep_t parsed;
+                if (ash_ep_parse(ip_buf, 1u, &parsed)) {
+                    ep_ip_only_str(&parsed, out, cap);
+                    return;
+                }
             }
         }
     }
@@ -2376,20 +2325,43 @@ static void handle_account_request(ash_http_account_t *srv,
 
 /* ---------------- Connection Worker & Accept Loop ---------------- */
 
+static void set_sock_timeout_ms(ash_sock_t s, int opt, uint32_t ms) {
+#ifdef _WIN32
+    DWORD tv = (DWORD)ms;
+    (void)setsockopt(s, SOL_SOCKET, opt, (const char *)&tv, (int)sizeof(tv));
+#else
+    struct timeval tv;
+    tv.tv_sec  = (time_t)(ms / 1000u);
+    tv.tv_usec = (suseconds_t)((ms % 1000u) * 1000u);
+    (void)setsockopt(s, SOL_SOCKET, opt, &tv, (socklen_t)sizeof(tv));
+#endif
+}
+
 static void set_conn_timeouts(ash_sock_t s) {
 #ifdef _WIN32
     /* Clear inherited FIONBIO from listening socket so SO_RCVTIMEO/SO_SNDTIMEO take effect */
     u_long nonblock = 0UL;
     (void)ioctlsocket(s, (long)FIONBIO, &nonblock);
-    DWORD tv = (DWORD)HTTP_IO_TIMEOUT_MS;
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof(tv));
+#endif
+    set_sock_timeout_ms(s, SO_SNDTIMEO, HTTP_IO_TIMEOUT_MS);
+}
+
+/* The per-call recv timeout alone lets a peer trickling one byte per timeout hold a worker for hours, so each recv is
+ * also capped by what is left of the whole-request deadline. Returns <= 0 once the deadline has passed. */
+static int recv_by_deadline(ash_sock_t s, char *buf, size_t len, uint64_t deadline_us) {
+    const uint64_t now_us = ash_now_us();
+    if (now_us >= deadline_us) {
+#ifndef _WIN32
+        errno = ETIMEDOUT; /* callers retry on a stale EINTR */
+#endif
+        return -1;
+    }
+    const uint64_t left_ms = ((deadline_us - now_us) + 999ULL) / 1000ULL;
+    set_sock_timeout_ms(s, SO_RCVTIMEO, (left_ms < HTTP_IO_TIMEOUT_MS) ? (uint32_t)left_ms : HTTP_IO_TIMEOUT_MS);
+#ifdef _WIN32
+    return recv(s, buf, (int)len, 0);
 #else
-    struct timeval tv;
-    tv.tv_sec  = (time_t)(HTTP_IO_TIMEOUT_MS / 1000u);
-    tv.tv_usec = (suseconds_t)((HTTP_IO_TIMEOUT_MS % 1000u) * 1000u);
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+    return (int)recv(s, buf, len, 0);
 #endif
 }
 
@@ -2409,6 +2381,7 @@ static bool parse_content_length_str(const char *s, size_t *out) {
 
 static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const ash_ep_t *peer) {
     set_conn_timeouts(sock);
+    const uint64_t deadline_us = ash_now_us() + ((uint64_t)srv->cfg.request_deadline_ms * 1000ULL);
 
     char hdr_buf[HTTP_MAX_HEADER_BYTES + 1u];
     size_t hdr_used = 0u;
@@ -2417,11 +2390,7 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
 
     while (!found_end && (hdr_used < HTTP_MAX_HEADER_BYTES)) {
         size_t space = HTTP_MAX_HEADER_BYTES - hdr_used;
-#ifdef _WIN32
-        int rd = recv(sock, hdr_buf + hdr_used, (int)space, 0);
-#else
-        ssize_t rd = recv(sock, hdr_buf + hdr_used, space, 0);
-#endif
+        int rd = recv_by_deadline(sock, hdr_buf + hdr_used, space, deadline_us);
         if (rd <= 0) {
 #ifndef _WIN32
             if ((rd < 0) && (errno == EINTR)) continue;
@@ -2600,11 +2569,7 @@ static void handle_client_socket(ash_http_account_t *srv, ash_sock_t sock, const
         size_t got = already;
         while (got < content_len) {
             size_t rem = content_len - got;
-#ifdef _WIN32
-            int rd = recv(sock, body + got, (int)rem, 0);
-#else
-            ssize_t rd = recv(sock, body + got, rem, 0);
-#endif
+            int rd = recv_by_deadline(sock, body + got, rem, deadline_us);
             if (rd <= 0) {
 #ifndef _WIN32
                 if ((rd < 0) && (errno == EINTR)) continue;
@@ -2637,7 +2602,7 @@ static void worker_thread_fn(void *arg) {
     for (;;) {
         ash_mutex_lock(&srv->q_mu);
         while ((srv->q_count == 0u) && !srv->stopping) {
-            cond_wait(&srv->q_cond, &srv->q_mu);
+            ash_cond_wait(&srv->q_cond, &srv->q_mu);
         }
         if ((srv->q_count == 0u) && srv->stopping) {
             ash_mutex_unlock(&srv->q_mu);
@@ -2698,7 +2663,7 @@ static void accept_thread_fn(void *arg) {
                     srv->q_peers[srv->q_tail] = peer;
                     srv->q_tail = (srv->q_tail + 1u) % HTTP_QUEUE_CAP;
                     srv->q_count++;
-                    cond_signal(&srv->q_cond);
+                    ash_cond_signal(&srv->q_cond);
                     ash_mutex_unlock(&srv->q_mu);
                 }
             }
@@ -2725,6 +2690,7 @@ ash_http_account_t *ash_http_account_start(const ash_http_account_cfg_t *cfg) {
     ash_http_account_t *srv = (ash_http_account_t *)calloc(1u, sizeof(ash_http_account_t));
     if (srv == NULL) return NULL;
     srv->cfg = *cfg;
+    if (srv->cfg.request_deadline_ms == 0u) srv->cfg.request_deadline_ms = HTTP_REQUEST_DEADLINE_MS;
     srv->listen_fd = ASH_INVALID_SOCK;
     snprintf(srv->terms_url, sizeof(srv->terms_url), "%s",
              (cfg->terms_url != NULL && cfg->terms_url[0] != '\0') ? cfg->terms_url : "/terms");
@@ -2741,7 +2707,7 @@ ash_http_account_t *ash_http_account_start(const ash_http_account_cfg_t *cfg) {
     srv->bound_port = ash_sock_bound_port(srv->listen_fd);
 
     ash_mutex_init(&srv->q_mu);
-    cond_init(&srv->q_cond);
+    ash_cond_init(&srv->q_cond);
 
     for (uint32_t i = 0u; i < HTTP_WORKERS; ++i) {
         if (!ash_thread_start(&srv->worker_threads[i], worker_thread_fn, srv, -1)) {
@@ -2763,7 +2729,7 @@ void ash_http_account_stop(ash_http_account_t *srv) {
     if (srv == NULL) return;
     ash_mutex_lock(&srv->q_mu);
     srv->stopping = true;
-    cond_broadcast(&srv->q_cond);
+    ash_cond_broadcast(&srv->q_cond);
     ash_mutex_unlock(&srv->q_mu);
 
     if (srv->accept_started) {
@@ -2786,7 +2752,7 @@ void ash_http_account_stop(ash_http_account_t *srv) {
         srv->listen_fd = ASH_INVALID_SOCK;
     }
 
-    cond_destroy(&srv->q_cond);
+    ash_cond_destroy(&srv->q_cond);
     ash_mutex_destroy(&srv->q_mu);
     free(srv);
 }

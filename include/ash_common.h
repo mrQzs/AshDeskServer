@@ -186,6 +186,20 @@ void ash_mutex_destroy(ash_mutex_t *m);
 void ash_mutex_lock(ash_mutex_t *m);
 void ash_mutex_unlock(ash_mutex_t *m);
 
+typedef struct {
+#ifdef _WIN32
+    CONDITION_VARIABLE cv;
+#else
+    pthread_cond_t cv;
+#endif
+} ash_cond_t;
+
+void ash_cond_init(ash_cond_t *c);
+void ash_cond_destroy(ash_cond_t *c);
+void ash_cond_wait(ash_cond_t *c, ash_mutex_t *m);
+void ash_cond_signal(ash_cond_t *c);
+void ash_cond_broadcast(ash_cond_t *c);
+
 typedef void (*ash_thread_fn)(void *arg);
 
 typedef struct {

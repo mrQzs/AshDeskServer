@@ -1,4 +1,5 @@
 #include "ash_common.h"
+#include "ash_cfg.h"
 #include "ash_crypto.h"
 #include "ash_wire.h"
 
@@ -17,6 +18,7 @@ static void usage(void) {
         "  ash_ctl gen-devkey\n"
         "  ash_ctl gen-server-key [--out <文件>]\n"
         "  ash_ctl show-server-key --file <文件>\n"
+        "  ash_ctl export-config [--rv <服务器>] [--relay <服务器>] [--key <公钥>] [--api <URL>]\n"
         "  ash_ctl issue-license --secret <64位HEX> --tier free|pro|vip|dedicated "
         "[--kbps N] [--pool-id N] [--days N] [--device 名称]\n"
         "  ash_ctl verify-license --secret <64位HEX> --token <80位HEX> [--device 名称]\n"
@@ -117,6 +119,43 @@ static int cmd_show_server_key(int argc, char **argv) {
     ash_skey_encode_pub(pub, b64);
     printf("pubkey=%s\n", b64);
     return 0;
+}
+
+static int cmd_export_config(int argc, char **argv) {
+    ash_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    for (int i = 2; i < argc; ++i) {
+        const char *option = argv[i];
+        if ((i + 1) >= argc) return 2;
+        const char *value = argv[++i];
+        bool *present = NULL;
+        char *destination = NULL;
+        if (strcmp(option, "--rv") == 0) {
+            present = &cfg.has_rv;
+            destination = cfg.rv;
+        } else if (strcmp(option, "--relay") == 0) {
+            present = &cfg.has_relay;
+            destination = cfg.relay;
+        } else if (strcmp(option, "--key") == 0) {
+            present = &cfg.has_key;
+            destination = cfg.key;
+        } else if (strcmp(option, "--api") == 0) {
+            present = &cfg.has_api;
+            destination = cfg.api;
+        } else {
+            return 2;
+        }
+        if (*present || strlen(value) >= ASH_CFG_FIELD_MAX) return 2;
+        *present = true;
+        memcpy(destination, value, strlen(value) + 1u);
+    }
+
+    char encoded[2048];
+    if (!ash_cfg_encode_ashcfg1(&cfg, encoded, sizeof encoded)) {
+        fprintf(stderr, "错误: 配置字段无效\n");
+        return 2;
+    }
+    return puts(encoded) == EOF ? 1 : 0;
 }
 
 static int cmd_issue_license(int argc, char **argv) {
@@ -224,6 +263,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "gen-devkey") == 0)     return cmd_gen_devkey();
     if (strcmp(argv[1], "gen-server-key") == 0) return cmd_gen_server_key(argc, argv);
     if (strcmp(argv[1], "show-server-key") == 0) return cmd_show_server_key(argc, argv);
+    if (strcmp(argv[1], "export-config") == 0) return cmd_export_config(argc, argv);
     if (strcmp(argv[1], "issue-license") == 0)  return cmd_issue_license(argc, argv);
     if (strcmp(argv[1], "verify-license") == 0) return cmd_verify_license(argc, argv);
 

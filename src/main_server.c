@@ -82,7 +82,7 @@ static void print_usage(void) {
         "  --port <N>                   主 UDP 端口（默认 %u）\n"
         "  --tcp-port <N>               TCP 443 防火墙穿透回退端口（默认 0 关闭，建议 443）\n"
         "  --ws-port <N>                独立 WebSocket 监听端口（默认 0 与 --tcp-port 共用，供反代分流）\n"
-        "  --trusted-proxy <IP>         信任 X-Real-IP / X-Forwarded-For 的反代 IP（默认仅回环）\n"
+        "  --trusted-proxy <IP>         信任其 X-Forwarded-For（取最右一跳，没有则 X-Real-IP）的反代 IP（默认仅回环）\n"
         "  --metrics-port <N>           Prometheus /metrics 与 /healthz 端口（默认 127.0.0.1）\n"
         "  --workers <N>                工作线程数（Linux SO_REUSEPORT，0=自动）\n"
         "  --max-hosts <N>              最大在线设备槽位（默认 65536）\n"
