@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-#define ASH_RELAY_SHARDS 64u
+#define ASH_RELAY_SHARDS      64u
+#define ASH_SESS_F_PREFER_TCP 0x01u
 
 typedef enum {
     ASH_ROUTE_DROP = 0,
@@ -114,6 +115,16 @@ bool ash_relay_bind_ticket(ash_relay_table_t *rt,
                            uint64_t now_us,
                            uint32_t now_wall_sec,
                            ash_msg_relay_bind_ok_t *out_ok);
+
+/* Atomic snapshot of a live session's TCP-leg usage and host name (for RELAYS_REQ filtering) */
+bool ash_relay_get_session_leg_info(ash_relay_table_t *rt,
+                                    uint32_t sess,
+                                    uint64_t now_us,
+                                    bool *out_uses_tcp,
+                                    char *out_host_name,
+                                    size_t host_name_cap);
+
+void ash_relay_mark_prefer_tcp(ash_relay_table_t *rt, uint32_t sess);
 
 /* Update host's UDP/TCP address across active sessions when host re-registers from a new NAT IP */
 void ash_relay_on_host_rebind(ash_relay_table_t *rt,

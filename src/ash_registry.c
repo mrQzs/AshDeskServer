@@ -223,7 +223,7 @@ ash_status_t ash_registry_on_reg_v1(ash_registry_t *reg,
         return ASH_STATUS_AUTH_FAILED;
     }
 
-    bool changed = (e->online == 0u) || !ash_ep_eq(&e->obs, from);
+    bool changed = (e->online == 0u) || !ash_ep_eq(&e->obs, from) || (e->tcp_conn_id != tcp_conn_id);
     e->online       = 1u;
     e->obs          = *from;
     e->tcp_conn_id  = tcp_conn_id;
@@ -359,7 +359,7 @@ ash_number_result_t ash_registry_on_reg_number(ash_registry_t *reg,
         (void)ash_atomic_inc(&reg->stat_auth_fail);
         return ASH_NUMBER_TAKEN;
     }
-    bool changed = (e->online == 0u) || !ash_ep_eq(&e->obs, from);
+    bool changed = (e->online == 0u) || !ash_ep_eq(&e->obs, from) || (e->tcp_conn_id != tcp_conn_id);
     number_set_online(e, m, from, tcp_conn_id, now_us);
     ash_mutex_unlock(&sh->mu);
 
@@ -433,6 +433,8 @@ ash_status_t ash_registry_on_reg_v2(ash_registry_t *reg,
         e->nat_type = m->nat_type;
     } else if (tcp_conn_id != 0ULL) {
         e->nat_type = (uint8_t)ASH_NAT_UDP_BLOCKED;
+    } else if (e->nat_type == (uint8_t)ASH_NAT_UDP_BLOCKED) {
+        e->nat_type = (uint8_t)ASH_NAT_UNKNOWN;
     }
     e->tier         = lic.tier;
     e->pool_id      = lic.pool_id;
@@ -756,6 +758,15 @@ void ash_registry_upsert_node(ash_registry_t *reg, const ash_msg_node_hb_t *hb, 
     ash_mutex_unlock(&reg->nodes_mu);
 }
 
+static bool relay_ep_usable(const ash_ep_t *ep) {
+    if (((ep->fam != 4u) && (ep->fam != 6u)) || (ep->port == 0u)) return false;
+    size_t len = (ep->fam == 4u) ? 4u : 16u;
+    for (size_t i = 0u; i < len; ++i) {
+        if (ep->ip[i] != 0u) return true;
+    }
+    return false;
+}
+
 bool ash_registry_select_relay(ash_registry_t *reg,
                                uint8_t tier,
                                uint16_t pool_id,
@@ -779,7 +790,7 @@ bool ash_registry_select_relay(ash_registry_t *reg,
             if (n->pool_id != 0u) continue;
             if (n->tier_max < tier) continue;
         }
-        if (need_tcp && (n->public_tcp.fam == 0u)) continue;
+        if (need_tcp && !relay_ep_usable(&n->public_tcp)) continue;
 
         /* Score by utilization permille + active session count */
         uint64_t util = (n->cap_kbps > 0u) ? (((uint64_t)n->used_kbps * 1000ULL) / n->cap_kbps) : 0ULL;
@@ -798,15 +809,6 @@ bool ash_registry_select_relay(ash_registry_t *reg,
     }
     ash_mutex_unlock(&reg->nodes_mu);
     return ok;
-}
-
-static bool relay_ep_usable(const ash_ep_t *ep) {
-    if (((ep->fam != 4u) && (ep->fam != 6u)) || (ep->port == 0u)) return false;
-    size_t len = (ep->fam == 4u) ? 4u : 16u;
-    for (size_t i = 0u; i < len; ++i) {
-        if (ep->ip[i] != 0u) return true;
-    }
-    return false;
 }
 
 size_t ash_registry_list_relays(ash_registry_t *reg,

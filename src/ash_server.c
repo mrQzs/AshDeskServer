@@ -27,6 +27,14 @@
  * above is dropped. With 64 KB a 1080p session over 443 lost 45 % of its packets (AshDesk test 2026-11-13) */
 #define ASH_TCP_SNDBUF      (1024 * 1024)
 #define ASH_TCP_IDLE_US     90000000ULL
+#define ASH_SIG_SESS_SLOTS  4096u
+
+typedef struct {
+    uint32_t sess;
+    uint64_t created_us;
+    uint8_t  tcp_flags;
+    char     host_name[ASH_MAX_NAME_LEN + 1u];
+} ash_sig_sess_slot_t;
 
 typedef struct {
     uint8_t rx[ASH_TCP_RX_CAP];
@@ -86,9 +94,14 @@ struct ash_server_s {
 
     ash_atomic_u64    unauth_sig_win_us;
     ash_atomic_u64    unauth_sig_cnt;
+    ash_atomic_u64    id_seq_counter;
     ash_atomic_u64    cookie_until_us;
     ash_atomic_u64    tcp_backpressure_drops;
     ash_atomic_u64    active_tcp_conns;
+
+    ash_mutex_t          sig_sess_mu;
+    bool                 has_sig_sess;
+    ash_sig_sess_slot_t *sig_sess;
 
     uint32_t          num_workers;
     ash_worker_t      workers[ASH_MAX_WORKERS];
@@ -453,6 +466,83 @@ static bool ep_ip_unset(const ash_ep_t *ep) {
     return true;
 }
 
+static bool sig_sess_alive(const ash_sig_sess_slot_t *sl, uint64_t now_us, uint64_t ttl_us) {
+    if (sl->sess == 0u) return false;
+    if (now_us <= sl->created_us) return true;
+    return (now_us - sl->created_us) < ttl_us;
+}
+
+static void sig_sess_record(ash_server_t *srv, uint32_t sess, uint64_t now_us,
+                            bool tcp_only, const char *host_name) {
+    if ((srv == NULL) || !srv->has_sig_sess || (srv->sig_sess == NULL) || (sess == 0u)) return;
+    uint64_t ttl_us = (srv->cfg.sess_ttl_sec > 0ULL) ? (srv->cfg.sess_ttl_sec * 1000000ULL) : 120000000ULL;
+    uint32_t start  = (sess ^ (sess >> 12u)) & (ASH_SIG_SESS_SLOTS - 1u);
+
+    ash_mutex_lock(&srv->sig_sess_mu);
+    ash_sig_sess_slot_t *free_slot = NULL;
+    for (uint32_t p = 0u; p < ASH_SIG_SESS_SLOTS; ++p) {
+        ash_sig_sess_slot_t *sl = &srv->sig_sess[(start + p) & (ASH_SIG_SESS_SLOTS - 1u)];
+        if (sl->sess == 0u) {
+            if (free_slot == NULL) free_slot = sl;
+            break;
+        }
+        if (sl->sess == sess) {
+            free_slot = sl;
+            break;
+        }
+        if (!sig_sess_alive(sl, now_us, ttl_us)) {
+            if (free_slot == NULL) free_slot = sl;
+        }
+    }
+    if (free_slot != NULL) {
+        free_slot->sess       = sess;
+        free_slot->created_us = now_us;
+        free_slot->tcp_flags  = tcp_only ? 1u : 0u;
+        if (host_name != NULL) {
+            size_t nl = strlen(host_name);
+            if (nl > ASH_MAX_NAME_LEN) nl = ASH_MAX_NAME_LEN;
+            memcpy(free_slot->host_name, host_name, nl);
+            free_slot->host_name[nl] = '\0';
+        } else {
+            free_slot->host_name[0] = '\0';
+        }
+    }
+    ash_mutex_unlock(&srv->sig_sess_mu);
+}
+
+static bool sig_sess_lookup(ash_server_t *srv, uint32_t sess, uint64_t now_us,
+                            bool *out_tcp_only, char *out_host_name, size_t host_name_cap) {
+    if (out_tcp_only != NULL) *out_tcp_only = true;
+    if ((out_host_name != NULL) && (host_name_cap > 0u)) out_host_name[0] = '\0';
+    if ((srv == NULL) || !srv->has_sig_sess || (srv->sig_sess == NULL) || (sess == 0u)) return false;
+
+    uint64_t ttl_us = (srv->cfg.sess_ttl_sec > 0ULL) ? (srv->cfg.sess_ttl_sec * 1000000ULL) : 120000000ULL;
+    uint32_t start  = (sess ^ (sess >> 12u)) & (ASH_SIG_SESS_SLOTS - 1u);
+
+    ash_mutex_lock(&srv->sig_sess_mu);
+    for (uint32_t p = 0u; p < ASH_SIG_SESS_SLOTS; ++p) {
+        const ash_sig_sess_slot_t *sl = &srv->sig_sess[(start + p) & (ASH_SIG_SESS_SLOTS - 1u)];
+        if (sl->sess == 0u) break;
+        if (sl->sess == sess) {
+            if (!sig_sess_alive(sl, now_us, ttl_us)) {
+                ash_mutex_unlock(&srv->sig_sess_mu);
+                return false;
+            }
+            if (out_tcp_only != NULL) *out_tcp_only = (sl->tcp_flags != 0u);
+            if ((out_host_name != NULL) && (host_name_cap > 0u)) {
+                size_t nl = strlen(sl->host_name);
+                if (nl >= host_name_cap) nl = host_name_cap - 1u;
+                memcpy(out_host_name, sl->host_name, nl);
+                out_host_name[nl] = '\0';
+            }
+            ash_mutex_unlock(&srv->sig_sess_mu);
+            return true;
+        }
+    }
+    ash_mutex_unlock(&srv->sig_sess_mu);
+    return false;
+}
+
 /* RELAYS_REQ (relay cluster, 12-13): which other relay nodes of the cluster can carry this session. Only an endpoint
  * holding one of the session's tokens may ask (they come from the cluster key). The answer is cut until it is no
  * longer than the request, so the server is no amplifier even for a spoofed source. */
@@ -469,14 +559,46 @@ static void handle_relays_req(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_
         ash_ip_guard_add_strike(&srv->guard, from, now_us);
         return;
     }
+
+    bool session_tcp_only = (tcp_conn_id != 0ULL);
+    if (!session_tcp_only) {
+        char host_name[ASH_MAX_NAME_LEN + 1u];
+        host_name[0] = '\0';
+        bool leg_tcp = false;
+        if (srv->has_relay) {
+            if (!ash_relay_get_session_leg_info(&srv->relay, m1->sess, now_us,
+                                                &leg_tcp, host_name, sizeof(host_name)) ||
+                leg_tcp) {
+                session_tcp_only = true;
+            }
+        } else {
+            if (!sig_sess_lookup(srv, m1->sess, now_us, &leg_tcp, host_name, sizeof(host_name)) ||
+                leg_tcp) {
+                session_tcp_only = true;
+            }
+        }
+        if (!session_tcp_only && (host_name[0] != '\0')) {
+            ash_host_entry_t host;
+            if (!ash_registry_lookup_host(&srv->registry, host_name, now_us, &host) ||
+                (host.tcp_conn_id != 0ULL) ||
+                (host.nat_type == (uint8_t)ASH_NAT_UDP_BLOCKED)) {
+                session_tcp_only = true;
+            }
+        }
+    }
+
     ash_rdv1_msg_t rr;
     memset(&rr, 0, sizeof(rr));
     rr.type = (uint8_t)ASH_RDV1_RELAYS;
     rr.req  = m1->req;
     rr.sess = m1->sess;
-    const ash_ep_t *self = ep_ip_unset(&srv->cfg.public_udp_ep) ? NULL : &srv->cfg.public_udp_ep;
-    rr.ncand = (uint8_t)ash_registry_list_relays(&srv->registry, (uint8_t)((m1->sess >> 29u) & 3u), now_us, self,
-                                                 rr.cand, ASH_MAX_RELAY_PEERS);
+    if (session_tcp_only) {
+        rr.ncand = 0u;
+    } else {
+        const ash_ep_t *self = ep_ip_unset(&srv->cfg.public_udp_ep) ? NULL : &srv->cfg.public_udp_ep;
+        rr.ncand = (uint8_t)ash_registry_list_relays(&srv->registry, (uint8_t)((m1->sess >> 29u) & 3u), now_us, self,
+                                                     rr.cand, ASH_MAX_RELAY_PEERS);
+    }
     const bool sign = (m1->has_skey_req != 0u) && srv->has_server_key;
     uint8_t rsp[512];
     size_t rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &rr, sign, m1->skey_nonce);
@@ -719,7 +841,9 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             if ((m1.host_flags & ASH_HF_WOL_OK) != 0u) {
                 ok1.host_flags = (uint8_t)ASH_SRVF_WOL;
             }
-            ok1.host_flags |= (uint8_t)ASH_SRVF_RELAYS;   /* answers RELAYS_REQ (relay cluster, 12-13) */
+            if (tcp_conn_id == 0ULL) {
+                ok1.host_flags |= (uint8_t)ASH_SRVF_RELAYS;   /* answers RELAYS_REQ (relay cluster, 12-13) */
+            }
             const bool sign_ok = (m1.has_skey_req != 0u) && srv->has_server_key;
             size_t rl = build_v1_msg_for_peer(srv, rsp, sizeof(rsp), &ok1, sign_ok, m1.skey_nonce);
             if ((ok1.host_flags != 0u) && ((rl == 0u) || (!sign_ok && (rl > len)))) {
@@ -789,6 +913,8 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         uint32_t now_min  = (uint32_t)(now_wall_ms / 60000ULL);
         uint32_t sess = 0u, tok_h = 0u, tok_c = 0u;
 
+        bool need_tcp_relay = (tcp_conn_id != 0ULL) || (host.tcp_conn_id != 0ULL) ||
+                              (host.nat_type == (uint8_t)ASH_NAT_UDP_BLOCKED);
         if (srv->has_relay) {
             if (!ash_relay_create_session(&srv->relay, host.name, m1.req,
                                           &host.obs, host.tcp_conn_id,
@@ -798,13 +924,18 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                                           &sess, &tok_h, &tok_c)) {
                 return;
             }
+            if (need_tcp_relay) {
+                ash_relay_mark_prefer_tcp(&srv->relay, sess);
+            }
             ash_relay_set_skey_nonces(&srv->relay, sess,
                                       host.has_skey != 0u, host.reg_nonce,
                                       m1.has_skey_req != 0u, m1.skey_nonce);
         } else {
-            uint32_t seq = (uint32_t)ash_atomic_inc(&srv->unauth_sig_cnt);
-            sess = ash_make_sess_id(eff_tier, now_min, seq);
+            uint32_t seq22 = (uint32_t)ash_atomic_inc(&srv->id_seq_counter) & 0x3FFFFFu;
+            if (seq22 == 0u) seq22 = (uint32_t)ash_atomic_inc(&srv->id_seq_counter) & 0x3FFFFFu;
+            sess = ash_make_sess_id(eff_tier, now_min, seq22);
             ash_derive_sess_tokens(srv->cfg.cluster_secret, sess, &tok_h, &tok_c);
+            sig_sess_record(srv, sess, now_us, need_tcp_relay, host.name);
         }
 
         ash_rdv1_msg_t cm;
@@ -928,7 +1059,9 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                                                         &eff_tier, &eff_pool);
         if ((lk.pool_id != 0u) && (eff_pool == 0u)) eff_pool = lk.pool_id;
 
-        bool need_tcp_relay = (lk.prefer_tcp != 0u) || (tcp_conn_id != 0ULL) || (host.tcp_conn_id != 0ULL);
+        bool need_tcp_relay = (lk.prefer_tcp != 0u) || (tcp_conn_id != 0ULL) || (host.tcp_conn_id != 0ULL) ||
+                              (host.nat_type == (uint8_t)ASH_NAT_UDP_BLOCKED) ||
+                              (lk.client_nat == (uint8_t)ASH_NAT_UDP_BLOCKED);
         ash_ep_t relay_udp, relay_tcp;
         if (!ash_registry_select_relay(&srv->registry, eff_tier, eff_pool, need_tcp_relay,
                                        now_us, &relay_udp, &relay_tcp)) {
@@ -946,10 +1079,15 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                                           &sess, &tok_h, &tok_c)) {
                 return;
             }
+            if (need_tcp_relay) {
+                ash_relay_mark_prefer_tcp(&srv->relay, sess);
+            }
         } else {
-            uint32_t seq = (uint32_t)ash_atomic_inc(&srv->unauth_sig_cnt);
-            sess = ash_make_sess_id(eff_tier, now_min, seq);
+            uint32_t seq22 = (uint32_t)ash_atomic_inc(&srv->id_seq_counter) & 0x3FFFFFu;
+            if (seq22 == 0u) seq22 = (uint32_t)ash_atomic_inc(&srv->id_seq_counter) & 0x3FFFFFu;
+            sess = ash_make_sess_id(eff_tier, now_min, seq22);
             ash_derive_sess_tokens(srv->cfg.cluster_secret, sess, &tok_h, &tok_c);
+            sig_sess_record(srv, sess, now_us, need_tcp_relay, host.name);
         }
 
         ash_ticket_claims_t tc;
@@ -1818,6 +1956,9 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
 
     srv->cfg        = *cfg;
     srv->metrics_fd = ASH_INVALID_SOCK;
+    uint32_t seed_id_seq = 1u;
+    (void)ash_csprng(&seed_id_seq, sizeof(seed_id_seq));
+    ash_atomic_init(&srv->id_seq_counter, (uint64_t)(seed_id_seq & 0x3FFFFFu));
     for (uint32_t i = 0u; i < ASH_MAX_WORKERS; ++i) {
         srv->workers[i].udp_fd        = ASH_INVALID_SOCK;
         srv->workers[i].probe_fd      = ASH_INVALID_SOCK;
@@ -1926,6 +2067,16 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
             return NULL;
         }
         srv->has_relay = true;
+    }
+
+    if (srv->has_registry && !srv->has_relay) {
+        srv->sig_sess = (ash_sig_sess_slot_t *)calloc(ASH_SIG_SESS_SLOTS, sizeof(ash_sig_sess_slot_t));
+        if (srv->sig_sess == NULL) {
+            ash_server_destroy(srv);
+            return NULL;
+        }
+        ash_mutex_init(&srv->sig_sess_mu);
+        srv->has_sig_sess = true;
     }
 
     uint32_t tcp_per_worker = (cfg->max_tcp_conns + srv->num_workers - 1u) / srv->num_workers;
@@ -2158,6 +2309,14 @@ void ash_server_destroy(ash_server_t *srv) {
 #endif
     }
 
+    if (srv->has_sig_sess) {
+        ash_mutex_destroy(&srv->sig_sess_mu);
+        srv->has_sig_sess = false;
+    }
+    if (srv->sig_sess != NULL) {
+        free(srv->sig_sess);
+        srv->sig_sess = NULL;
+    }
     if (srv->has_registry) ash_registry_destroy(&srv->registry);
     if (srv->has_relay)    ash_relay_destroy(&srv->relay);
     if (srv->has_guard)    ash_ip_guard_destroy(&srv->guard);
@@ -2195,6 +2354,7 @@ size_t ash_server_allocated_bytes(const ash_server_t *srv) {
     size_t total = sizeof(*srv) + ash_ip_guard_memory_bytes(&srv->guard);
     if (srv->has_registry) total += ash_registry_memory_bytes(&srv->registry);
     if (srv->has_relay)    total += ash_relay_memory_bytes(&srv->relay);
+    if (srv->sig_sess != NULL) total += (size_t)ASH_SIG_SESS_SLOTS * sizeof(ash_sig_sess_slot_t);
     for (uint32_t i = 0u; i < srv->num_workers; ++i) {
         total += (size_t)srv->workers[i].tcp_cap * sizeof(ash_tcp_slot_t);
     }

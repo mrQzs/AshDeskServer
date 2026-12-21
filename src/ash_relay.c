@@ -278,6 +278,51 @@ bool ash_relay_bind_ticket(ash_relay_table_t *rt,
     return true;
 }
 
+void ash_relay_mark_prefer_tcp(ash_relay_table_t *rt, uint32_t sess) {
+    if ((rt == NULL) || (sess == 0u)) return;
+    ash_relay_shard_t *sh = &rt->shards[sess & (ASH_RELAY_SHARDS - 1u)];
+    ash_mutex_lock(&sh->mu);
+    for (uint32_t i = 0u; i < sh->cap; ++i) {
+        ash_relay_sess_t *s = &sh->slots[i];
+        if (s->sess == sess) {
+            s->flags = (uint8_t)(s->flags | ASH_SESS_F_PREFER_TCP);
+            break;
+        }
+    }
+    ash_mutex_unlock(&sh->mu);
+}
+
+bool ash_relay_get_session_leg_info(ash_relay_table_t *rt,
+                                    uint32_t sess,
+                                    uint64_t now_us,
+                                    bool *out_uses_tcp,
+                                    char *out_host_name,
+                                    size_t host_name_cap) {
+    if (out_uses_tcp != NULL) *out_uses_tcp = false;
+    if ((out_host_name != NULL) && (host_name_cap > 0u)) out_host_name[0] = '\0';
+    if ((rt == NULL) || (sess == 0u)) return false;
+
+    ash_relay_shard_t *sh = &rt->shards[sess & (ASH_RELAY_SHARDS - 1u)];
+    ash_mutex_lock(&sh->mu);
+    const ash_relay_sess_t *s = shard_find_sess(sh, sess, now_us, rt->cfg.sess_ttl_us, NULL);
+    if (s == NULL) {
+        ash_mutex_unlock(&sh->mu);
+        return false;
+    }
+    if (out_uses_tcp != NULL) {
+        *out_uses_tcp = (s->h_tcp_conn != 0ULL) || (s->c_tcp_conn != 0ULL) ||
+                        ((s->flags & ASH_SESS_F_PREFER_TCP) != 0u);
+    }
+    if ((out_host_name != NULL) && (host_name_cap > 0u)) {
+        size_t nl = strlen(s->host_name);
+        if (nl >= host_name_cap) nl = host_name_cap - 1u;
+        memcpy(out_host_name, s->host_name, nl);
+        out_host_name[nl] = '\0';
+    }
+    ash_mutex_unlock(&sh->mu);
+    return true;
+}
+
 void ash_relay_on_host_rebind(ash_relay_table_t *rt,
                               const char *host_name,
                               const ash_ep_t *new_ep,
