@@ -81,7 +81,8 @@ static size_t get_ep_v2(const uint8_t *src, size_t rem, ash_ep_t *ep, bool allow
 /* ---------------- v1 Compatible Codec (adp_rdv) ---------------- */
 /* F1_HF: host_flags as a body byte; such messages carry no trailing extension.
  * F1_NONCE: the 8-byte ownership nonce as a body field. F1_OWN: may end with the ownership proof extension (REG only).
- * F1_NOEXT: fixed-layout WoL messages that never carry the 0xE1 trailing extension. */
+ * F1_NOEXT: fixed-layout WoL messages that never carry the 0xE1 trailing extension.
+ * F1_PAD: pad_len u8 | pad[pad_len] (RELAYS_REQ pads itself up to the size of the answer). */
 enum {
     F1_REQ      = 1,
     F1_ST       = 2,
@@ -96,7 +97,8 @@ enum {
     F1_WPUSH    = 1024,
     F1_NOEXT    = 2048,
     F1_SKEY_REQ = 4096,
-    F1_SKEY_RSP = 8192
+    F1_SKEY_RSP = 8192,
+    F1_PAD      = 16384
 };
 
 static int rdv1_fields(uint8_t t) {
@@ -120,6 +122,8 @@ static int rdv1_fields(uint8_t t) {
     case ASH_RDV1_WOL_ACK:     return F1_REQ | F1_WACK | F1_NOEXT | F1_SKEY_RSP;
     case ASH_RDV1_WOL_PUSH:    return F1_REQ | F1_WPUSH | F1_NOEXT | F1_SKEY_RSP;
     case ASH_RDV1_BAD_KEY:     return F1_REQ | F1_NOEXT;
+    case ASH_RDV1_RELAYS_REQ:  return F1_REQ | F1_ST | F1_PAD | F1_NOEXT | F1_SKEY_REQ;
+    case ASH_RDV1_RELAYS:      return F1_REQ | F1_ST | F1_CAND | F1_NOEXT | F1_SKEY_RSP;
     default:                   return 0;
     }
 }
@@ -193,6 +197,11 @@ size_t ash_rdv1_build(uint8_t *out, size_t cap, const ash_rdv1_msg_t *m) {
         memcpy(b + n, m->wol_ip, ASH_WOL_IPV4_LEN);
         n += ASH_WOL_IPV4_LEN;
         b[n++] = m->wol_prefix;
+    }
+    if ((f & F1_PAD) != 0) {
+        b[n++] = m->pad_len;
+        memset(b + n, 0, m->pad_len);
+        n += m->pad_len;
     }
     if ((f & F1_NONCE) != 0) {
         memcpy(b + n, m->own_nonce, ASH_OWN_NONCE_LEN);
@@ -383,6 +392,13 @@ bool ash_rdv1_parse(const uint8_t *buf, size_t len, ash_rdv1_msg_t *out) {
         memcpy(out->wol_ip, buf + o, ASH_WOL_IPV4_LEN);
         o += ASH_WOL_IPV4_LEN;
         out->wol_prefix = buf[o++];
+    }
+    if ((f & F1_PAD) != 0) {
+        if (o >= len) return false;
+        uint8_t pl = buf[o++];
+        if ((o + pl) > len) return false;
+        out->pad_len = pl;
+        o += pl;
     }
     if ((f & F1_NONCE) != 0) {
         if ((o + ASH_OWN_NONCE_LEN) > len) return false;

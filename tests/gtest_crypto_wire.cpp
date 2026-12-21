@@ -745,3 +745,74 @@ TEST(WireCodec, Rfc6455WebSocketHandshakeAndMaskedFrames) {
     uint8_t bad_64[2] = { 0x82u, 0xFFu };
     EXPECT_EQ(ash_ws_frame_decode(bad_64, sizeof(bad_64), dec_out, sizeof(dec_out), &out_l, &op), -1);
 }
+
+/* Relay cluster (12-13): RELAYS_REQ req | sess tok | pad_len | pad, RELAYS req | sess tok | ncand | cand*. Both are new
+ * types after BAD_KEY (no v1 or v2 collision), keep the strict "no unknown trailing bytes" rule, and sign like the rest */
+TEST(WireCodec, V1RelaysRequestAndAnswerRoundTripPaddedAndSigned) {
+    EXPECT_EQ((uint8_t)ASH_RDV1_RELAYS_REQ, 0x26u);
+    EXPECT_EQ((uint8_t)ASH_RDV1_RELAYS,     0x27u);
+    EXPECT_EQ((uint32_t)ASH_SRVF_RELAYS & (uint32_t)ASH_SRVF_WOL, 0u);
+
+    ash_rdv1_msg_t rq, dec;
+    std::memset(&rq, 0, sizeof(rq));
+    rq.type    = ASH_RDV1_RELAYS_REQ;
+    rq.req     = 0x01020304u;
+    rq.sess    = 0x2A345678u;
+    rq.tok     = 0x11223347u;
+    rq.pad_len = 120u;
+    uint8_t wire[512];
+    size_t qn = ash_rdv1_build(wire, sizeof(wire), &rq);
+    ASSERT_EQ(qn, 2u + 4u + 8u + 1u + 120u);
+    for (size_t i = 15u; i < qn; ++i) EXPECT_EQ(wire[i], 0u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, qn, &dec));
+    EXPECT_EQ(dec.type, (uint8_t)ASH_RDV1_RELAYS_REQ);
+    EXPECT_EQ(dec.req, rq.req);
+    EXPECT_EQ(dec.sess, rq.sess);
+    EXPECT_EQ(dec.tok, rq.tok);
+    EXPECT_EQ(dec.pad_len, 120u);
+    EXPECT_FALSE(ash_rdv1_parse(wire, qn - 1u, &dec));      /* padding cut short */
+    wire[qn] = 0u;
+    EXPECT_FALSE(ash_rdv1_parse(wire, qn + 1u, &dec));      /* one byte too many */
+    rq.pad_len = 0u;
+    ASSERT_EQ(ash_rdv1_build(wire, sizeof(wire), &rq), 15u);
+    ASSERT_TRUE(ash_rdv1_parse(wire, 15u, &dec));
+    EXPECT_EQ(dec.pad_len, 0u);
+    EXPECT_FALSE(ash_rdv1_parse(wire, 14u, &dec));          /* no pad_len byte at all */
+
+    uint8_t seed[32], pub[32], sec[64];
+    std::memset(seed, 0x42, sizeof(seed));
+    ash_ed25519_keypair(seed, pub, sec);
+    const uint8_t nonce[ASH_SKEY_NONCE_LEN] = { 1u, 3u, 5u, 7u, 9u, 11u, 13u, 15u };
+    rq.pad_len = 120u;
+    qn = ash_rdv1_build_signed_req(wire, sizeof(wire), &rq, pub, nonce);
+    ASSERT_EQ(qn, 135u + ASH_SKEY_EXT_REQ_BYTES);
+    ASSERT_TRUE(ash_rdv1_parse(wire, qn, &dec));
+    EXPECT_EQ(dec.has_skey_req, 1u);
+    EXPECT_EQ(dec.skey_prefix_len, 135u);
+    EXPECT_EQ(dec.pad_len, 120u);
+
+    ash_rdv1_msg_t ans;
+    std::memset(&ans, 0, sizeof(ans));
+    ans.type  = ASH_RDV1_RELAYS;
+    ans.req   = rq.req;
+    ans.sess  = rq.sess;
+    ans.ncand = 2u;
+    ASSERT_TRUE(ash_ep_parse("154.36.173.34:44200", 0u, &ans.cand[0]));
+    ASSERT_TRUE(ash_ep_parse("[2001:db8::7]:44200", 0u, &ans.cand[1]));
+    size_t an = ash_rdv1_build_signed_rsp(wire, sizeof(wire), &ans, sec, nonce);
+    ASSERT_EQ(an, 2u + 4u + 8u + 1u + 7u + 19u + ASH_SKEY_EXT_RSP_BYTES);
+    ASSERT_LE(an, qn);                                       /* a padded request is never out-sized by its answer */
+    ASSERT_TRUE(ash_rdv1_parse(wire, an, &dec));
+    EXPECT_EQ(dec.type, (uint8_t)ASH_RDV1_RELAYS);
+    EXPECT_EQ(dec.req, rq.req);
+    EXPECT_EQ(dec.sess, rq.sess);
+    EXPECT_EQ(dec.tok, 0u);
+    ASSERT_EQ(dec.ncand, 2u);
+    EXPECT_TRUE(ash_ep_eq(&dec.cand[0], &ans.cand[0]));
+    EXPECT_TRUE(ash_ep_eq(&dec.cand[1], &ans.cand[1]));
+    EXPECT_EQ(dec.has_skey_rsp, 1u);
+    EXPECT_TRUE(ash_skey_verify(pub, nonce, wire, dec.skey_prefix_len, dec.skey_sig));
+    wire[3] ^= 0x01u;                                        /* tampered req: the signature no longer holds */
+    ASSERT_TRUE(ash_rdv1_parse(wire, an, &dec));
+    EXPECT_FALSE(ash_skey_verify(pub, nonce, wire, dec.skey_prefix_len, dec.skey_sig));
+}

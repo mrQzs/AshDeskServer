@@ -45,6 +45,10 @@ extern "C" {
 
 /* Server capability bits carried in ASH_RDV1_REG_OK host_flags (0xE1 trailing extension) */
 #define ASH_SRVF_WOL         0x01u  /* Server supports ASH_RDV1_WOL_REG / WOL_REQ */
+#define ASH_SRVF_RELAYS      0x02u  /* Server answers ASH_RDV1_RELAYS_REQ (relay cluster, 12-13) */
+
+/* Most relay nodes one ASH_RDV1_RELAYS answer lists */
+#define ASH_MAX_RELAY_PEERS  4u
 
 #define ASH_WOL_MAC_LEN      6u
 #define ASH_WOL_IPV4_LEN     4u
@@ -120,6 +124,15 @@ typedef enum {
     ASH_RDV1_WOL_PUSH        = 0x24,
     /* Server key pin rejection (A1-01), placed at 0x25 (37) to avoid v2 0x10..0x1E & WoL 0x20..0x24. */
     ASH_RDV1_BAD_KEY         = 0x25,
+    /* Relay cluster (12-13), placed at 0x26 / 0x27 after BAD_KEY. An endpoint with a live relay session asks its signaling
+     * server which other relay nodes of the cluster can carry that session:
+     *   RELAYS_REQ  req | sess tok | pad_len u8 | pad[pad_len] (zeros)
+     *   RELAYS      req | sess tok (tok = 0) | ncand | cand* (the other nodes' public UDP endpoints, at most ASH_MAX_RELAY_PEERS)
+     * The session tokens are derived from the cluster key, so every node of the cluster hydrates the same session
+     * statelessly from its first relay packet; both endpoints probe each node and move their traffic to the fastest.
+     * The answer is never longer than the request (the list is cut to fit): requesters pad themselves. */
+    ASH_RDV1_RELAYS_REQ      = 0x26,
+    ASH_RDV1_RELAYS          = 0x27,
 
     /* v2 Production Authenticated Signaling & Cluster Control */
     ASH_MSG_COOKIE_CHALLENGE = 0x10,
@@ -172,6 +185,8 @@ typedef struct {
     uint8_t  wol_ip[ASH_WOL_IPV4_LEN];
     uint8_t  wol_verifier[ASH_WOL_VERIFIER_LEN];
     uint8_t  wol_tok[ASH_WOL_TOK_LEN];
+    /* RELAYS_REQ padding length (the pad bytes are zeros on the wire and not kept) */
+    uint8_t  pad_len;
     /* Server Key Pinning (0xE3 on requests, 0xE4 on server responses) */
     uint8_t  has_skey_req;
     uint8_t  has_skey_rsp;
