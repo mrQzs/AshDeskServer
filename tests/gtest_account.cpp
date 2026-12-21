@@ -4,11 +4,13 @@
 #include "ash_common.h"
 #include "ash_crypto.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,48 @@ void test_otp_issued_cb(const char *email, ash_acc_otp_purpose_t purpose, const 
     st->last_email   = email ? email : "";
     st->last_purpose = purpose;
     st->last_code    = code6 ? code6 : "";
+}
+
+/* Controllable SMTP stand-in: delivery can fail, or block until the test releases it. */
+struct SmtpProbe {
+    std::atomic<uint64_t> now_ms{ 1700000000000ULL };
+    std::atomic<bool>     smtp_up{ true };
+    std::atomic<bool>     hold{ false };
+    std::atomic<bool>     release{ false };
+    std::atomic<int>      entered{ 0 };
+    std::atomic<int>      finished{ 0 };
+    std::string           last_code;
+};
+
+uint64_t probe_now_ms(void *ctx) {
+    return static_cast<const SmtpProbe *>(ctx)->now_ms.load();
+}
+
+void probe_otp_issued(const char *, ash_acc_otp_purpose_t, const char *code6, void *ctx) {
+    static_cast<SmtpProbe *>(ctx)->last_code = code6 ? code6 : "";
+}
+
+bool probe_send_otp(const char *, ash_acc_otp_purpose_t, const char *, void *ctx) {
+    auto *p = static_cast<SmtpProbe *>(ctx);
+    p->entered++;
+    bool ok = p->smtp_up.load();
+    if (p->hold.load()) {
+        for (int i = 0; (i < 300) && !p->release.load(); ++i) {
+            ash_sleep_ms(10u);
+        }
+        ok = ok && p->release.load();
+    }
+    p->finished++;
+    return ok;
+}
+
+template <typename Pred>
+bool wait_until(Pred pred, int timeout_ms = 3000) {
+    for (int waited = 0; waited < timeout_ms; waited += 5) {
+        if (pred()) return true;
+        ash_sleep_ms(5u);
+    }
+    return pred();
 }
 
 ash_acc_kdf_t make_valid_kdf(uint8_t salt_seed = 0x11u) {
@@ -59,6 +103,24 @@ std::vector<uint8_t> make_bytes(size_t n, uint8_t start_val) {
         v[i] = static_cast<uint8_t>((start_val + i) & 0xFFu);
     }
     return v;
+}
+
+std::vector<char> read_file_bytes(const std::filesystem::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::vector<char>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+ash_acc_err_t register_account(ash_account_svc_t *svc, TestClockAndOtp &clock, const char *ip, const char *email,
+                               const uint8_t ver[ASH_ACC_VERIFIER_LEN], const ash_acc_device_input_t &dev,
+                               ash_acc_auth_result_t *out_auth) {
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    const ash_acc_err_t sent = ash_account_send_code(svc, ip, email, ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail);
+    if (sent != ASH_ACC_OK) return sent;
+    const ash_acc_kdf_t kdf = make_valid_kdf(0x44u);
+    const uint8_t env[32] = { 0x12u, 0x34u };
+    return ash_account_register(svc, ip, email, clock.last_code.c_str(), &kdf, ver, env, sizeof(env), 1u, &dev, true,
+                                out_auth, &detail);
 }
 
 } // namespace
@@ -258,6 +320,130 @@ TEST(AccountAntiEnum, PreloginFakeSaltAndSendCodeDoNotLeakExistence) {
     ash_account_destroy(svc);
 }
 
+TEST(AccountAntiEnum, SendCodeResultIsIdenticalForRegisteredAndUnregisteredEmailWhenSmtpIsDown) {
+    SmtpProbe probe;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.1", "real@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_kdf_t kdf = make_valid_kdf();
+    uint8_t verifier[ASH_ACC_VERIFIER_LEN];
+    std::memset(verifier, 0x22u, sizeof(verifier));
+    const uint8_t env[16] = { 1u, 2u, 3u, 4u };
+    const ash_acc_device_input_t dev = make_dev("dev-a", "Workstation", "123456789", "windows");
+    ash_acc_auth_result_t auth{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.1", "real@example.com", probe.last_code.c_str(),
+                                   &kdf, verifier, env, sizeof(env), 1u, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+
+    probe.smtp_up = false;
+
+    const ash_acc_otp_purpose_t purposes[] = { ASH_ACC_PURPOSE_REGISTER, ASH_ACC_PURPOSE_RESET_PASSWORD };
+    for (const ash_acc_otp_purpose_t purpose : purposes) {
+        probe.now_ms += 65000ULL;
+        uint32_t cd_known = 0u, ttl_known = 0u, cd_unknown = 0u, ttl_unknown = 0u;
+        ash_acc_err_detail_t d_known{}, d_unknown{};
+        const ash_acc_err_t e_known = ash_account_send_code(svc, "198.51.100.2", "real@example.com",
+                                                            purpose, &cd_known, &ttl_known, &d_known);
+        const ash_acc_err_t e_unknown = ash_account_send_code(svc, "198.51.100.3", "ghost@example.com",
+                                                              purpose, &cd_unknown, &ttl_unknown, &d_unknown);
+        EXPECT_EQ(e_known, ASH_ACC_OK) << "purpose=" << static_cast<int>(purpose);
+        EXPECT_EQ(e_unknown, ASH_ACC_OK) << "purpose=" << static_cast<int>(purpose);
+        EXPECT_EQ(cd_known, cd_unknown);
+        EXPECT_EQ(ttl_known, ttl_unknown);
+        EXPECT_EQ(d_known.code, d_unknown.code);
+        EXPECT_EQ(d_known.remaining_attempts, d_unknown.remaining_attempts);
+        EXPECT_EQ(d_known.retry_after_sec, d_unknown.retry_after_sec);
+    }
+
+    /* Delivery is attempted only for real targets: the initial registration plus one per purpose afterwards. */
+    EXPECT_TRUE(wait_until([&] { return probe.entered.load() == 3; }));
+    uint64_t mail_failed = 0ULL;
+    EXPECT_TRUE(wait_until([&] {
+        ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed, nullptr, nullptr);
+        return mail_failed == 2ULL;
+    }));
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, SendCodeReturnsWithoutWaitingForSmtpDelivery) {
+    SmtpProbe probe;
+    probe.hold = true;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    EXPECT_EQ(ash_account_send_code(svc, "198.51.100.1", "slow@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    /* The caller got its answer while delivery is still blocked: latency is independent of the SMTP round trip. */
+    EXPECT_EQ(probe.finished.load(), 0);
+
+    probe.release = true;
+    EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 1; }));
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAntiEnum, FullDeliveryQueueDropsAndCountsInsteadOfFailingTheRequest) {
+    SmtpProbe probe;
+    probe.hold = true;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.send_otp_fn   = probe_send_otp;
+    cfg.on_otp_issued = probe_otp_issued;
+    cfg.now_ms_fn     = probe_now_ms;
+    cfg.user_ctx      = &probe;
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    auto send_to = [&](int i) {
+        const std::string ip    = "198.51.100." + std::to_string(i);
+        const std::string email = "u" + std::to_string(i) + "@example.com";
+        return ash_account_send_code(svc, ip.c_str(), email.c_str(),
+                                     ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail);
+    };
+
+    /* One job is in flight (blocked), then the 64-slot queue fills; the next request is dropped, not rejected. */
+    ASSERT_EQ(send_to(1), ASH_ACC_OK);
+    ASSERT_TRUE(wait_until([&] { return probe.entered.load() == 1; }));
+    for (int i = 2; i <= 65; ++i) {
+        ASSERT_EQ(send_to(i), ASH_ACC_OK) << i;
+    }
+    EXPECT_EQ(send_to(66), ASH_ACC_OK);
+
+    uint64_t mail_failed = 0ULL;
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed, nullptr, nullptr);
+    EXPECT_EQ(mail_failed, 1ULL);
+
+    probe.release = true;
+    EXPECT_TRUE(wait_until([&] { return probe.finished.load() == 65; }));
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, &mail_failed, nullptr, nullptr);
+    EXPECT_EQ(mail_failed, 1ULL);
+    ash_account_destroy(svc);
+}
+
 TEST(AccountAuth, ChangePasswordRequiresOldVerifierAndBlankResetBumpsEpochAndWipesCfgSlots) {
     TestClockAndOtp clock;
     ash_account_cfg_t cfg{};
@@ -371,6 +557,64 @@ TEST(AccountAuth, ChangePasswordRequiresOldVerifierAndBlankResetBumpsEpochAndWip
               ASH_ACC_OK);
     EXPECT_EQ(got16, ct_sec.size());
     EXPECT_EQ(sec_out, ct_sec);
+
+    ash_account_destroy(svc);
+}
+
+TEST(AccountAuth, RefreshTokenRotatesOnUseAndReplayedOrCrossUsedTokensAreRejected) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.pbkdf2_iters           = 1000u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint32_t cooldown = 0u, ttl = 0u;
+    ash_acc_err_detail_t detail{};
+    ASSERT_EQ(ash_account_send_code(svc, "198.51.100.70", "rot@example.com",
+                                    ASH_ACC_PURPOSE_REGISTER, &cooldown, &ttl, &detail),
+              ASH_ACC_OK);
+    const ash_acc_kdf_t kdf = make_valid_kdf();
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    const uint8_t env[12] = { 1, 2, 3 };
+    const ash_acc_device_input_t dev = make_dev("dev-rot", "Rot", "100200300", "windows");
+    ash_acc_auth_result_t a0{};
+    ASSERT_EQ(ash_account_register(svc, "198.51.100.70", "rot@example.com", clock.last_code.c_str(),
+                                   &kdf, ver, env, sizeof(env), 1u, &dev, false, &a0, &detail),
+              ASH_ACC_OK);
+
+    char acc1[ASH_ACC_TOKEN_STR_MAX]{}, ref1[ASH_ACC_TOKEN_STR_MAX]{};
+    ASSERT_EQ(ash_account_refresh_token(svc, a0.refresh_token, acc1, ref1, &detail), ASH_ACC_OK);
+    EXPECT_STRNE(acc1, a0.access_token);
+    EXPECT_STRNE(ref1, a0.refresh_token);
+
+    /* The used refresh token and the replaced access token are dead; reuse does not revoke the live session */
+    char tmp_acc[ASH_ACC_TOKEN_STR_MAX]{}, tmp_ref[ASH_ACC_TOKEN_STR_MAX]{};
+    EXPECT_EQ(ash_account_refresh_token(svc, a0.refresh_token, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+    EXPECT_EQ(ash_account_authenticate(svc, a0.access_token, nullptr, nullptr, &detail), ASH_ACC_ERR_UNAUTHORIZED);
+
+    /* An access token is not a refresh credential and a refresh token is not a bearer token */
+    EXPECT_EQ(ash_account_refresh_token(svc, acc1, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+    EXPECT_EQ(ash_account_authenticate(svc, ref1, nullptr, nullptr, &detail), ASH_ACC_ERR_UNAUTHORIZED);
+    EXPECT_EQ(ash_account_authenticate(svc, acc1, nullptr, nullptr, &detail), ASH_ACC_OK);
+
+    char acc2[ASH_ACC_TOKEN_STR_MAX]{}, ref2[ASH_ACC_TOKEN_STR_MAX]{};
+    ASSERT_EQ(ash_account_refresh_token(svc, ref1, acc2, ref2, &detail), ASH_ACC_OK);
+
+    /* keep_signed_in=false: the refresh token lives 24 h from the last refresh */
+    clock.now_ms += ASH_ACC_REFRESH_SHORT_TTL_MS;
+    EXPECT_EQ(ash_account_refresh_token(svc, ref2, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
+
+    /* Logout kills the session's refresh token too */
+    ash_acc_auth_result_t a3{};
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.71", "rot@example.com", ver, &dev, false, &a3, &detail), ASH_ACC_OK);
+    ASSERT_EQ(ash_account_logout(svc, a3.access_token, nullptr, &detail), ASH_ACC_OK);
+    EXPECT_EQ(ash_account_refresh_token(svc, a3.refresh_token, tmp_acc, tmp_ref, &detail), ASH_ACC_ERR_TOKEN_EXPIRED);
 
     ash_account_destroy(svc);
 }
@@ -585,4 +829,395 @@ TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCo
     }
 
     fs::remove(db_file, ec);
+}
+
+TEST(AccountPersistence, SynchronousWriteBeyondDbCapFailsWithStorageErrorAndKeepsPreviousFileLoadable) {
+    namespace fs = std::filesystem;
+    const fs::path db_file  = fs::temp_directory_path() / "ash_gtest_accounts_cap_sync.db";
+    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_cap_sync.db.tmp";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    fs::remove(tmp_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    const ash_acc_device_input_t dev = make_dev("dev-cap", "Studio", "111222333", "linux");
+    ash_acc_auth_result_t auth{};
+    ash_acc_err_detail_t detail{};
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        ASSERT_EQ(register_account(svc, clock, "198.51.100.50", "first@example.com", ver, dev, &auth), ASH_ACC_OK);
+        ash_account_destroy(svc);
+    }
+    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    /* A snapshot of exactly max_db_bytes is still accepted, matching the load side. */
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.51", "first@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(fs::file_size(db_file), cfg.max_db_bytes);
+    const std::vector<char> at_cap = read_file_bytes(db_file);
+
+    ash_acc_auth_result_t auth2{};
+    EXPECT_EQ(register_account(svc, clock, "198.51.100.52", "second@example.com", ver, dev, &auth2),
+              ASH_ACC_ERR_STORAGE);
+    EXPECT_EQ(read_file_bytes(db_file), at_cap);
+    EXPECT_FALSE(fs::exists(tmp_file));
+    EXPECT_FALSE(ash_account_flush(svc));
+    EXPECT_EQ(read_file_bytes(db_file), at_cap);
+    ash_account_destroy(svc);
+
+    /* The file that stayed on disk must still load under the same cap. */
+    svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    EXPECT_EQ(ash_account_login(svc, "198.51.100.53", "first@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+    EXPECT_EQ(ash_account_login(svc, "198.51.100.53", "second@example.com", ver, &dev, true, &auth2, &detail),
+              ASH_ACC_ERR_INVALID_CREDENTIALS);
+    ash_account_destroy(svc);
+
+    fs::remove(db_file, ec);
+}
+
+TEST(AccountPersistence, DeferredFlushBeyondDbCapLeavesPreviousFileUntouchedAndLoadable) {
+    namespace fs = std::filesystem;
+    const fs::path db_file  = fs::temp_directory_path() / "ash_gtest_accounts_cap_deferred.db";
+    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_cap_deferred.db.tmp";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    fs::remove(tmp_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    const ash_acc_device_input_t dev = make_dev("dev-cap", "Studio", "111222333", "linux");
+    ash_acc_auth_result_t auth{};
+    ash_acc_err_detail_t detail{};
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        ASSERT_EQ(register_account(svc, clock, "198.51.100.60", "first@example.com", ver, dev, &auth), ASH_ACC_OK);
+        ash_account_destroy(svc);
+    }
+    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.61", "first@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+    const std::vector<char> at_cap = read_file_bytes(db_file);
+
+    /* The sync put is accepted into memory; the debounced flush that follows must not write an unloadable file. */
+    const auto ct = make_bytes(64u, 0x5Au);
+    ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, true, ct.data(), static_cast<uint32_t>(ct.size()),
+                                        nullptr),
+              ASH_ACC_OK);
+    clock.now_ms += 1500ULL;
+    ash_account_tick(svc);
+    EXPECT_EQ(read_file_bytes(db_file), at_cap);
+    EXPECT_FALSE(fs::exists(tmp_file));
+    EXPECT_FALSE(ash_account_flush(svc));
+    ash_account_destroy(svc);
+
+    svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    EXPECT_EQ(ash_account_login(svc, "198.51.100.62", "first@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+    ash_account_destroy(svc);
+
+    fs::remove(db_file, ec);
+}
+
+struct DbMetrics {
+    uint64_t bytes    = 0u;
+    uint64_t failures = 0u;
+};
+
+static DbMetrics db_metrics(ash_account_svc_t *svc) {
+    DbMetrics m;
+    ash_account_get_metrics(svc, nullptr, nullptr, nullptr, nullptr, &m.bytes, &m.failures);
+    return m;
+}
+
+TEST(AccountMetrics, DbBytesIsTheSnapshotFileSizeAfterEachWriteAndAfterReload) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_size.db";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    ash_acc_auth_result_t auth{};
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    EXPECT_FALSE(fs::exists(db_file));
+    EXPECT_EQ(db_metrics(svc).bytes, 0u);
+
+    ASSERT_EQ(register_account(svc, clock, "198.51.100.70", "first@example.com", ver,
+                               make_dev("dev-m1", "Studio", "111222333", "linux"), &auth),
+              ASH_ACC_OK);
+    const uint64_t one = fs::file_size(db_file);
+    EXPECT_EQ(db_metrics(svc).bytes, one);
+    ASSERT_EQ(register_account(svc, clock, "198.51.100.71", "second@example.com", ver,
+                               make_dev("dev-m2", "Laptop", "444555666", "linux"), &auth),
+              ASH_ACC_OK);
+    const uint64_t two = fs::file_size(db_file);
+    EXPECT_GT(two, one);
+    EXPECT_EQ(db_metrics(svc).bytes, two);
+    EXPECT_EQ(db_metrics(svc).failures, 0u);
+    ash_account_destroy(svc);
+
+    /* A restarted service reports the file it loaded before it writes anything. */
+    const uint64_t on_disk = fs::file_size(db_file);
+    svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    EXPECT_EQ(db_metrics(svc).bytes, on_disk);
+    EXPECT_EQ(db_metrics(svc).failures, 0u);
+    ash_account_destroy(svc);
+
+    fs::remove(db_file, ec);
+}
+
+TEST(AccountMetrics, SynchronousWriteRefusedOverTheCapIsCountedAndDbBytesStaysAtTheFileOnDisk) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_cap_sync.db";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    ash_acc_auth_result_t auth{};
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        ASSERT_EQ(register_account(svc, clock, "198.51.100.72", "first@example.com", ver,
+                                   make_dev("dev-m1", "Studio", "111222333", "linux"), &auth),
+                  ASH_ACC_OK);
+        ash_account_destroy(svc);
+    }
+    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    EXPECT_EQ(db_metrics(svc).bytes, cfg.max_db_bytes);
+    EXPECT_EQ(db_metrics(svc).failures, 0u);
+
+    EXPECT_EQ(register_account(svc, clock, "198.51.100.73", "second@example.com", ver,
+                               make_dev("dev-m2", "Laptop", "444555666", "linux"), &auth),
+              ASH_ACC_ERR_STORAGE);
+    EXPECT_EQ(db_metrics(svc).failures, 1u);
+    EXPECT_EQ(db_metrics(svc).bytes, cfg.max_db_bytes);
+    EXPECT_FALSE(ash_account_flush(svc));
+    EXPECT_EQ(db_metrics(svc).failures, 2u);
+    EXPECT_EQ(db_metrics(svc).bytes, cfg.max_db_bytes);
+    ash_account_destroy(svc);
+
+    fs::remove(db_file, ec);
+}
+
+TEST(AccountMetrics, DeferredFlushRefusedOverTheCapIsCountedOnceAlthoughTheRequestSucceeded) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_cap_deferred.db";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    const ash_acc_device_input_t dev = make_dev("dev-m1", "Studio", "111222333", "linux");
+    ash_acc_auth_result_t auth{};
+    ash_acc_err_detail_t detail{};
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        ASSERT_EQ(register_account(svc, clock, "198.51.100.74", "first@example.com", ver, dev, &auth), ASH_ACC_OK);
+        ash_account_destroy(svc);
+    }
+    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.75", "first@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_OK);
+
+    /* The client is answered before the debounced flush runs, so the counter is the only sign the write failed. */
+    const auto ct = make_bytes(64u, 0x5Au);
+    ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, true, ct.data(), static_cast<uint32_t>(ct.size()),
+                                        nullptr),
+              ASH_ACC_OK);
+    EXPECT_EQ(db_metrics(svc).failures, 0u);
+    clock.now_ms += 1500ULL;
+    ash_account_tick(svc);
+    EXPECT_EQ(db_metrics(svc).failures, 1u);
+    EXPECT_EQ(db_metrics(svc).bytes, cfg.max_db_bytes);
+
+    /* A refused snapshot is not retried on every tick: only a new mutation tries again. */
+    for (int i = 0; i < 8; ++i) {
+        clock.now_ms += 1500ULL;
+        ash_account_tick(svc);
+    }
+    EXPECT_EQ(db_metrics(svc).failures, 1u);
+    ash_account_destroy(svc);
+
+    fs::remove(db_file, ec);
+}
+
+TEST(AccountMetrics, DeferredFlushThatCannotWriteIsCountedOnEachRetryAndDbBytesCatchesUpOnceItLands) {
+    namespace fs = std::filesystem;
+    const fs::path db_file  = fs::temp_directory_path() / "ash_gtest_accounts_metrics_io.db";
+    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_io.db.tmp";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    fs::remove_all(tmp_file, ec);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x66u, sizeof(ver));
+    ash_acc_auth_result_t auth{};
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    ASSERT_EQ(register_account(svc, clock, "198.51.100.76", "first@example.com", ver,
+                               make_dev("dev-m1", "Studio", "111222333", "linux"), &auth),
+              ASH_ACC_OK);
+    const uint64_t before = fs::file_size(db_file);
+
+    /* A directory where the temporary snapshot goes makes every write fail, as a full or read-only disk would. */
+    ASSERT_TRUE(fs::create_directory(tmp_file));
+    const auto ct = make_bytes(64u, 0x5Au);
+    ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, true, ct.data(), static_cast<uint32_t>(ct.size()),
+                                        nullptr),
+              ASH_ACC_OK);
+    clock.now_ms += 1500ULL;
+    ash_account_tick(svc);
+    EXPECT_EQ(db_metrics(svc).failures, 1u);
+    EXPECT_EQ(db_metrics(svc).bytes, before);
+    clock.now_ms += 250ULL;
+    ash_account_tick(svc);
+    EXPECT_EQ(db_metrics(svc).failures, 2u);
+    EXPECT_EQ(fs::file_size(db_file), before);
+
+    fs::remove(tmp_file, ec);
+    ASSERT_FALSE(ec);
+    clock.now_ms += 250ULL;
+    ash_account_tick(svc);
+    EXPECT_EQ(db_metrics(svc).failures, 2u);
+    EXPECT_GT(fs::file_size(db_file), before);
+    EXPECT_EQ(db_metrics(svc).bytes, fs::file_size(db_file));
+    ash_account_destroy(svc);
+
+    fs::remove(db_file, ec);
+}
+
+TEST(AccountRateLimit, ActiveLoginBackoffIsNotEvictedByAFloodOfOtherEmails) {
+    TestClockAndOtp clock;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.pbkdf2_iters           = 1000u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x22u, sizeof(ver));
+    const ash_acc_device_input_t dev = make_dev("dev-a", "Workstation", "123456789", "windows");
+    ash_acc_auth_result_t auth{};
+    ash_acc_err_detail_t detail{};
+
+    /* The fifth consecutive failure locks the email for 5 s */
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_EQ(ash_account_login(svc, "198.51.100.1", "victim@example.com", ver, &dev, true, &auth, &detail),
+                  ASH_ACC_ERR_INVALID_CREDENTIALS);
+    }
+    ASSERT_EQ(ash_account_login(svc, "198.51.100.1", "victim@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_RATE_LIMITED);
+
+    /* More distinct emails than the 4096-entry rate table holds, from many source IPs (15 logins/min/IP), all inside
+     * the 5 s lock; the victim's entry is the oldest throughout */
+    int unexpected = 0;
+    for (int i = 0; i < 4200; ++i) {
+        clock.now_ms += 1ULL;
+        char ip[32];
+        char email[48];
+        std::snprintf(ip, sizeof(ip), "10.%d.%d.%d", (i / 10) / 65536, ((i / 10) / 256) % 256, (i / 10) % 256);
+        std::snprintf(email, sizeof(email), "flood%d@example.com", i);
+        if (ash_account_login(svc, ip, email, ver, &dev, true, &auth, &detail) != ASH_ACC_ERR_INVALID_CREDENTIALS) {
+            ++unexpected;
+        }
+    }
+    ASSERT_EQ(unexpected, 0);
+
+    clock.now_ms += 100ULL;
+    EXPECT_EQ(ash_account_login(svc, "198.51.100.2", "victim@example.com", ver, &dev, true, &auth, &detail),
+              ASH_ACC_ERR_RATE_LIMITED)
+        << "victim's lockout was washed out of the table by unrelated emails";
+
+    ash_account_destroy(svc);
 }

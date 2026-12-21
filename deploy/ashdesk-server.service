@@ -4,6 +4,8 @@
 # Ports: UDP 44200 (signaling + relay) and 44201 (NAT probe), TCP 443 (firewall fallback);
 #        /metrics (18388) and account/sync HTTP (18389) bind 127.0.0.1 only.
 # HTTPS Reverse Proxy: Terminate TLS (https://accounts.example.com -> http://127.0.0.1:18389) via Caddy or Nginx.
+#   Client IP = rightmost X-Forwarded-For hop, else X-Real-IP, from a loopback peer: the proxy must APPEND to
+#   X-Forwarded-For (Caddy reverse_proxy does by default; Nginx: proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;).
 [Unit]
 Description=AshDeskServer (signaling + relay)
 After=network-online.target
