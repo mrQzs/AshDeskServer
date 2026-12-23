@@ -6,6 +6,7 @@
 #include "ash_ratelimit.h"
 #include "ash_registry.h"
 #include "ash_relay.h"
+#include "ash_smtp.h"
 #include "ash_wire.h"
 
 #ifdef __cplusplus
@@ -79,10 +80,17 @@ typedef struct {
     uint16_t            account_port;         /* 0 = disabled, 65535 = ephemeral auto port */
     const char         *account_bind_ip;      /* Default "127.0.0.1" */
     const char         *account_db_path;      /* Default "accounts.db" when account_port != 0 */
-    const char         *smtp_server;          /* "<IP:Port>" for verification email delivery */
+    uint64_t            account_max_db_bytes;     /* 0 = unbounded */
+    uint32_t            account_max_devices;      /* 0 = unbounded */
+    uint32_t            account_max_sync_devices; /* 0 = unbounded */
+    uint32_t            account_max_sync_secrets; /* 0 = unbounded */
+    const char         *smtp_server;          /* "<host>:<Port>" for verification email delivery */
     const char         *smtp_from;            /* Sender email address */
-    const char         *smtp_user;            /* Optional SMTP AUTH PLAIN username */
-    const char         *smtp_pass;            /* Optional SMTP AUTH PLAIN password */
+    const char         *smtp_user;            /* Optional SMTP AUTH username */
+    const char         *smtp_pass;            /* Optional SMTP AUTH password */
+    ash_smtp_tls_t      smtp_tls_mode;        /* Default ASH_SMTP_TLS_AUTO */
+    bool                smtp_skip_tls_verify; /* Default false */
+    const char         *smtp_ca_file;         /* Optional PEM CA file for SMTP TLS verification */
     const char         *terms_url;            /* Optional Terms URL for /api/v1/account/meta */
     const char         *privacy_url;          /* Optional Privacy URL for /api/v1/account/meta */
     uint32_t            account_pbkdf2_iters; /* 0 = default 100000 */

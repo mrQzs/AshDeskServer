@@ -48,6 +48,19 @@ static bool parse_u32_strict(const char *s, uint32_t *out) {
     return true;
 }
 
+static bool parse_u64_strict(const char *s, uint64_t *out) {
+    if ((s == NULL) || (*s == '\0')) return false;
+    uint64_t v = 0ULL;
+    for (size_t i = 0u; s[i] != '\0'; ++i) {
+        if ((s[i] < '0') || (s[i] > '9')) return false;
+        uint64_t digit = (uint64_t)((uint8_t)s[i] - (uint8_t)'0');
+        if (v > ((UINT64_MAX - digit) / 10ULL)) return false;
+        v = (v * 10ULL) + digit;
+    }
+    *out = v;
+    return true;
+}
+
 static bool load_hex_key_file(const char *path, uint8_t out_key[32]) {
     FILE *f = fopen(path, "rb");
     if (f == NULL) return false;
@@ -105,21 +118,31 @@ static void print_usage(void) {
         "  --pool-id <N>                专享节点池 ID（0=公共共享池，>0=企业专享节点）\n"
         "  --public-udp <IP:Port>       中继节点对外宣告的公网 UDP 地址\n"
         "  --public-tcp <IP:Port>       中继节点对外宣告的公网 TCP 443 地址\n"
-        "  --id-server <IP:Port>        独立 Relay 节点上报心跳的信令服务器地址\n"
+        "  --id-server <IP:Port>        独立 Relay 节点上报心跳的信令服务器地址\n",
+        (unsigned)ASH_DEFAULT_UDP_PORT
+    );
+    fputs(
         "  --server-key <64位HEX>       服务器身份 Ed25519 私钥种子（32 字节 HEX）\n"
         "  --server-key-file <文件>     服务器身份私钥文件（不存在时自动生成 0600 文件）\n"
         "  --require-key                拒绝未携带或密钥不匹配的 0xE3 客户端（须配公钥）\n"
         "  --account-port <N>           账号与端到端同步 HTTP 监听端口（默认 0 关闭，建议 18389 配 HTTPS 反代）\n"
         "  --account-bind <IP>          账号 HTTP 绑定地址（默认 127.0.0.1）\n"
-        "  --account-db <文件>          账号持久化快照路径（默认工作目录下 accounts.db）\n"
-        "  --smtp-server <IP:Port>      验证码 SMTP 服务器（如 127.0.0.1:25）\n"
+        "  --account-db <文件>          账号持久化目录前缀（<文件>.shards/，默认 accounts.db）\n"
+        "  --max-account-db-bytes <N>   账号分片库磁盘总上限字节（默认 0=不限）\n"
+        "  --max-account-devices <N>    单账号最大活跃设备数（默认 0=不限）\n"
+        "  --max-sync-devices <N>       单账号设备同步记录上限（默认 0=不限）\n"
+        "  --max-sync-secrets <N>       单账号密码同步记录上限（默认 0=不限）\n"
+        "  --smtp-server <Host:Port>    验证码 SMTP 服务器（如 smtp.example.com:587 或 127.0.0.1:25）\n"
         "  --smtp-from <邮箱>           验证码邮件发件人地址\n"
-        "  --smtp-user <账号>           可选 SMTP AUTH PLAIN 用户名\n"
-        "  --smtp-pass-file <文件>      可选 SMTP AUTH PLAIN 密码文件\n"
+        "  --smtp-user <账号>           可选 SMTP AUTH 用户名（支持 PLAIN / LOGIN）\n"
+        "  --smtp-pass-file <文件>      可选 SMTP AUTH 密码文件\n"
+        "  --smtp-tls auto|none|starttls|smtps SMTP TLS 模式（默认 auto：465->SMTPS, 587->STARTTLS）\n"
+        "  --smtp-ca <PEM文件>          可选 SMTP TLS 根证书 PEM 文件\n"
+        "  --smtp-insecure              跳过 SMTP TLS 证书与主机名校验（仅限测试，不安全）\n"
         "  --terms-url <URL>            /api/v1/account/meta 返回的用户协议链接\n"
         "  --privacy-url <URL>          /api/v1/account/meta 返回的隐私政策链接\n"
         "  --stats-interval <秒>        控制台统计输出周期（默认 10，0=关闭）\n",
-        (unsigned)ASH_DEFAULT_UDP_PORT
+        stderr
     );
 }
 
@@ -135,6 +158,10 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
         }
         if (strcmp(a, "--require-key") == 0) {
             cfg->require_server_key = true;
+            continue;
+        }
+        if (strcmp(a, "--smtp-insecure") == 0) {
+            cfg->smtp_skip_tls_verify = true;
             continue;
         }
         if ((strcmp(a, "--help") == 0) || (strcmp(a, "-h") == 0)) {
@@ -239,6 +266,14 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
             cfg->account_bind_ip = v;
         } else if (strcmp(a, "--account-db") == 0) {
             cfg->account_db_path = v;
+        } else if (strcmp(a, "--max-account-db-bytes") == 0) {
+            if (!parse_u64_strict(v, &cfg->account_max_db_bytes)) return false;
+        } else if (strcmp(a, "--max-account-devices") == 0) {
+            if (!parse_u32_strict(v, &cfg->account_max_devices)) return false;
+        } else if (strcmp(a, "--max-sync-devices") == 0) {
+            if (!parse_u32_strict(v, &cfg->account_max_sync_devices)) return false;
+        } else if (strcmp(a, "--max-sync-secrets") == 0) {
+            if (!parse_u32_strict(v, &cfg->account_max_sync_secrets)) return false;
         } else if (strcmp(a, "--smtp-server") == 0) {
             cfg->smtp_server = v;
         } else if (strcmp(a, "--smtp-from") == 0) {
@@ -248,6 +283,14 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
         } else if (strcmp(a, "--smtp-pass-file") == 0) {
             if (!load_secret_line_file(v, g_smtp_pass_buf, sizeof(g_smtp_pass_buf))) return false;
             cfg->smtp_pass = g_smtp_pass_buf;
+        } else if (strcmp(a, "--smtp-tls") == 0) {
+            if (strcmp(v, "auto") == 0) cfg->smtp_tls_mode = ASH_SMTP_TLS_AUTO;
+            else if (strcmp(v, "none") == 0) cfg->smtp_tls_mode = ASH_SMTP_TLS_NONE;
+            else if (strcmp(v, "starttls") == 0) cfg->smtp_tls_mode = ASH_SMTP_TLS_STARTTLS;
+            else if (strcmp(v, "smtps") == 0) cfg->smtp_tls_mode = ASH_SMTP_TLS_SMTPS;
+            else return false;
+        } else if (strcmp(a, "--smtp-ca") == 0) {
+            cfg->smtp_ca_file = v;
         } else if (strcmp(a, "--terms-url") == 0) {
             cfg->terms_url = v;
         } else if (strcmp(a, "--privacy-url") == 0) {
@@ -261,6 +304,9 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
     if (cfg->require_server_key && !cfg->has_server_key) {
         fprintf(stderr, "错误: --require-key 必须配合 --server-key 或 --server-key-file 使用\n");
         return false;
+    }
+    if (cfg->smtp_skip_tls_verify) {
+        fprintf(stderr, "警告: 已启用 --smtp-insecure，SMTP TLS 证书与主机名校验已关闭（不安全，仅限测试）\n");
     }
     return true;
 }

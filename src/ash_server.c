@@ -2197,22 +2197,30 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
     }
 
     if (cfg->account_port != 0u) {
-        srv->smtp_cfg.server = cfg->smtp_server;
-        srv->smtp_cfg.from   = ((cfg->smtp_from != NULL) && (cfg->smtp_from[0] != '\0'))
-                             ? cfg->smtp_from : "noreply@ashdesk.local";
-        srv->smtp_cfg.user   = cfg->smtp_user;
-        srv->smtp_cfg.pass   = cfg->smtp_pass;
+        ash_smtp_cfg_defaults(&srv->smtp_cfg);
+        srv->smtp_cfg.server          = cfg->smtp_server;
+        srv->smtp_cfg.from            = ((cfg->smtp_from != NULL) && (cfg->smtp_from[0] != '\0'))
+                                      ? cfg->smtp_from : "noreply@ashdesk.local";
+        srv->smtp_cfg.user            = cfg->smtp_user;
+        srv->smtp_cfg.pass            = cfg->smtp_pass;
+        srv->smtp_cfg.tls_mode        = cfg->smtp_tls_mode;
+        srv->smtp_cfg.skip_tls_verify = cfg->smtp_skip_tls_verify;
+        srv->smtp_cfg.ca_file         = cfg->smtp_ca_file;
 
         ash_account_cfg_t acfg;
         ash_account_cfg_defaults(&acfg);
         acfg.db_path = ((cfg->account_db_path != NULL) && (cfg->account_db_path[0] != '\0'))
                      ? cfg->account_db_path : "accounts.db";
-        acfg.pbkdf2_iters           = cfg->account_pbkdf2_iters;
-        acfg.allow_otp_without_smtp = cfg->account_allow_otp_without_smtp;
-        acfg.send_otp_fn            = ((cfg->smtp_server != NULL) && (cfg->smtp_server[0] != '\0'))
-                                    ? srv_send_otp_smtp : NULL;
-        acfg.on_otp_issued          = (cfg->account_on_otp_cb != NULL) ? srv_on_otp_issued : NULL;
-        acfg.user_ctx               = srv;
+        acfg.max_db_bytes            = cfg->account_max_db_bytes;
+        acfg.max_devices_per_account = cfg->account_max_devices;
+        acfg.max_sync_dev_items      = cfg->account_max_sync_devices;
+        acfg.max_sync_sec_items      = cfg->account_max_sync_secrets;
+        acfg.pbkdf2_iters            = cfg->account_pbkdf2_iters;
+        acfg.allow_otp_without_smtp  = cfg->account_allow_otp_without_smtp;
+        acfg.send_otp_fn             = ((cfg->smtp_server != NULL) && (cfg->smtp_server[0] != '\0'))
+                                     ? srv_send_otp_smtp : NULL;
+        acfg.on_otp_issued           = (cfg->account_on_otp_cb != NULL) ? srv_on_otp_issued : NULL;
+        acfg.user_ctx                = srv;
 
         srv->acc_svc = ash_account_create(&acfg);
         if (srv->acc_svc == NULL) {

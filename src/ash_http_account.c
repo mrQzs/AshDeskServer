@@ -599,7 +599,10 @@ static bool jdoc_parse(jdoc_t *d, const char *src, size_t len) {
 }
 
 static size_t jobj_get(const jdoc_t *d, size_t obj_idx, const char *key) {
-    if ((obj_idx == SIZE_MAX) || (d->nodes[obj_idx].type != J_OBJ)) return SIZE_MAX;
+    if ((d == NULL) || (d->nodes == NULL) || (obj_idx == SIZE_MAX) ||
+        (obj_idx >= d->node_cnt) || (d->nodes[obj_idx].type != J_OBJ)) {
+        return SIZE_MAX;
+    }
     size_t cur = d->nodes[obj_idx].first_child;
     while (cur != SIZE_MAX) {
         if (strcmp(d->str_arena + d->nodes[cur].key_off, key) == 0) return cur;
@@ -1231,7 +1234,6 @@ static void handle_account_request(ash_http_account_t *srv,
                 size_t cur_it = sdoc.nodes[items_idx].first_child;
                 while (cur_it != SIZE_MAX) {
                     rcnt++;
-                    if (rcnt > ASH_SYNC_SEC_MAX_ITEMS) { ok = false; break; }
                     cur_it = sdoc.nodes[cur_it].next_sibling;
                 }
                 if (ok && (rcnt > 0u)) {
@@ -1852,7 +1854,6 @@ static void handle_account_request(ash_http_account_t *srv,
                 size_t cur_it = sdoc.nodes[devs_idx].first_child;
                 while (cur_it != SIZE_MAX) {
                     dcnt++;
-                    if (dcnt > ASH_SYNC_DEV_MAX_ITEMS) { ok = false; break; }
                     cur_it = sdoc.nodes[cur_it].next_sibling;
                 }
                 if (ok && (dcnt > 0u)) {
@@ -1966,13 +1967,33 @@ static void handle_account_request(ash_http_account_t *srv,
     }
 
     if ((strcmp(method, "GET") == 0) && (strcmp(path, "/api/v1/account/devices") == 0)) {
-        ash_acc_device_info_t devs[ASH_ACC_MAX_DEVICES];
+        ash_acc_device_info_t stack_devs[ASH_ACC_MAX_DEVICES];
+        ash_acc_device_info_t *dyn_devs = NULL;
+        const ash_acc_device_info_t *devs = stack_devs;
         size_t cnt = 0u;
         ash_acc_err_detail_t detail = { 0 };
-        ash_acc_err_t err = ash_account_list_devices(srv->cfg.acc_svc, bearer, devs, ASH_ACC_MAX_DEVICES, &cnt, &detail);
+        ash_acc_err_t err = ash_account_list_devices(srv->cfg.acc_svc, bearer, stack_devs, ASH_ACC_MAX_DEVICES,
+                                                     &cnt, &detail);
         if (err != ASH_ACC_OK) {
             send_acc_error(sock, err, &detail);
             return;
+        }
+        if (cnt > ASH_ACC_MAX_DEVICES) {
+            size_t cap = cnt;
+            dyn_devs = (ash_acc_device_info_t *)calloc(cap, sizeof(*dyn_devs));
+            if (dyn_devs == NULL) {
+                send_json_error(sock, 500, "Internal Server Error", "storage_error", "Out of memory", NULL);
+                return;
+            }
+            size_t cnt2 = 0u;
+            err = ash_account_list_devices(srv->cfg.acc_svc, bearer, dyn_devs, cap, &cnt2, &detail);
+            if (err != ASH_ACC_OK) {
+                free(dyn_devs);
+                send_acc_error(sock, err, &detail);
+                return;
+            }
+            cnt  = (cnt2 < cap) ? cnt2 : cap;
+            devs = dyn_devs;
         }
         hbuf_t b = { 0 };
         hbuf_puts(&b, "{\"devices\":[");
@@ -1992,6 +2013,7 @@ static void handle_account_request(ash_http_account_t *srv,
             hbuf_puts(&b, devs[i].is_current ? "true}" : "false}");
         }
         hbuf_puts(&b, "]}");
+        free(dyn_devs);
         send_json_ok(sock, &b);
         hbuf_free(&b);
         return;
@@ -2052,12 +2074,22 @@ static void handle_account_request(ash_http_account_t *srv,
     if (strcmp(path, "/api/v1/account/send-code") == 0) {
         const char *email = jobj_get_str(&doc, 0u, "email");
         const char *purp  = jobj_get_str(&doc, 0u, "purpose");
-        ash_acc_otp_purpose_t purpose = (purp != NULL && strcmp(purp, "register") == 0) ? ASH_ACC_PURPOSE_REGISTER
-                                      : (purp != NULL && strcmp(purp, "reset_password") == 0) ? ASH_ACC_PURPOSE_RESET_PASSWORD
-                                      : (ash_acc_otp_purpose_t)0;
+        ash_acc_otp_purpose_t purpose = ASH_ACC_PURPOSE_REGISTER;
+        bool valid_purp = false;
+        if (purp != NULL) {
+            if (strcmp(purp, "register") == 0) {
+                purpose    = ASH_ACC_PURPOSE_REGISTER;
+                valid_purp = true;
+            } else if (strcmp(purp, "reset_password") == 0) {
+                purpose    = ASH_ACC_PURPOSE_RESET_PASSWORD;
+                valid_purp = true;
+            }
+        }
         uint32_t cooldown = 0u, ttl = 0u;
         ash_acc_err_detail_t detail = { 0 };
-        ash_acc_err_t err = ash_account_send_code(srv->cfg.acc_svc, client_ip, email, purpose, &cooldown, &ttl, &detail);
+        ash_acc_err_t err = valid_purp
+            ? ash_account_send_code(srv->cfg.acc_svc, client_ip, email, purpose, &cooldown, &ttl, &detail)
+            : ASH_ACC_ERR_INVALID_ARG;
         jdoc_free(&doc);
         if (err != ASH_ACC_OK) {
             send_acc_error(sock, err, &detail);
