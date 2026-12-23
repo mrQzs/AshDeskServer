@@ -1663,3 +1663,83 @@ TEST(AccountScalability, LegacyAshaFileAutoMigratesToShardedStoreAndExceeds256Mi
 
     remove_db_store(big_file);
 }
+
+TEST(AccountScalability, ConcurrentSameShardMutationsDuringFlushNeverLoseLatestWrite) {
+    namespace fs = std::filesystem;
+    TestClockAndOtp clk;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_acc_concurrent_shard.db";
+    remove_db_store(db_file);
+    const std::string db_str = db_file.string();
+
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.pbkdf2_iters           = 1000u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.user_ctx               = &clk;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x55u, sizeof(ver));
+    ash_acc_auth_result_t auth{};
+    constexpr uint32_t kTotalUpdates = 240u;
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        ASSERT_EQ(register_account(svc, clk, "10.66.1.1", "race-shard@example.com", ver,
+                                   make_dev("d-race", "RaceBox", "123", "win"), &auth),
+                  ASH_ACC_OK);
+
+        std::atomic<bool> stop_flusher{ false };
+        std::thread flusher([&]() {
+            while (!stop_flusher.load(std::memory_order_relaxed)) {
+                (void)ash_account_flush(svc);
+            }
+        });
+
+        const std::vector<uint8_t> payload(256u, 0x7Eu);
+        uint64_t expected_ver = 0ULL;
+        for (uint32_t i = 0u; i < kTotalUpdates; ++i) {
+            uint8_t rec_id[16]{};
+            ash_put_be32(rec_id, 1u);
+            char mut_id[32]{};
+            std::snprintf(mut_id, sizeof(mut_id), "mut-%u", static_cast<unsigned>(i + 1u));
+            ash_sync_dev_put_result_t put_res{};
+            ash_acc_err_detail_t detail{};
+            ASSERT_EQ(ash_account_put_device(svc, auth.access_token, rec_id, expected_ver, false,
+                                             1000ULL + i, mut_id, 1u, false,
+                                             payload.data(), static_cast<uint16_t>(payload.size()),
+                                             &put_res, &detail),
+                      ASH_ACC_OK);
+            ASSERT_EQ(put_res.conflict_kind, ASH_SYNC_CONFLICT_NONE);
+            expected_ver = put_res.version;
+        }
+        EXPECT_EQ(expected_ver, static_cast<uint64_t>(kTotalUpdates));
+
+        stop_flusher.store(true, std::memory_order_relaxed);
+        flusher.join();
+        /* Destroy flushes remaining sync_dirty/soft_dirty shards; must NOT have lost shard dirty bit during concurrent flush */
+        ash_account_destroy(svc);
+    }
+
+    {
+        ash_account_svc_t *svc2 = ash_account_create(&cfg);
+        ASSERT_NE(svc2, nullptr);
+        ash_sync_dev_view_t items[8]{};
+        size_t out_cnt = 0u;
+        uint64_t server_seq = 0ULL;
+        bool has_more = false;
+        ash_acc_err_detail_t detail{};
+        ASSERT_EQ(ash_account_pull_devices(svc2, auth.access_token, 0ULL, 8u, nullptr, nullptr, nullptr,
+                                           &server_seq, nullptr, &has_more, items, 8u, &out_cnt, &detail),
+                  ASH_ACC_OK);
+        ASSERT_EQ(out_cnt, 1u);
+        EXPECT_EQ(items[0].version, static_cast<uint64_t>(kTotalUpdates));
+        EXPECT_EQ(server_seq, static_cast<uint64_t>(kTotalUpdates));
+        ash_account_destroy(svc2);
+    }
+
+    remove_db_store(db_file);
+}

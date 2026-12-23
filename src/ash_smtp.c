@@ -12,7 +12,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winternl.h>
 #include <security.h>
+#ifndef SCHANNEL_USE_BLACKLISTS
+#define SCHANNEL_USE_BLACKLISTS
+#endif
 #include <schannel.h>
 #include <wincrypt.h>
 #else
@@ -442,7 +446,28 @@ static bool win_verify_peer_cert(smtp_conn_t *c, const char *host, const ash_smt
     return ok;
 }
 
-static bool win_tls_handshake(smtp_conn_t *c, const char *host, bool is_ip, const ash_smtp_cfg_t *cfg) {
+static bool win_acquire_client_cred(CredHandle *out_cred) {
+    TimeStamp ts;
+#ifdef SCH_CREDENTIALS_VERSION
+    TLS_PARAMETERS tls_param;
+    memset(&tls_param, 0, sizeof(tls_param));
+    tls_param.grbitDisabledProtocols = (DWORD)(SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT |
+                                               SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT);
+    SCH_CREDENTIALS sc5;
+    memset(&sc5, 0, sizeof(sc5));
+    sc5.dwVersion = SCH_CREDENTIALS_VERSION;
+    sc5.dwFlags   = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION
+#ifdef SCH_USE_STRONG_CRYPTO
+                  | SCH_USE_STRONG_CRYPTO
+#endif
+                  ;
+    sc5.cTlsParameters = 1u;
+    sc5.pTlsParameters = &tls_param;
+    if (AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
+                                  NULL, &sc5, NULL, NULL, out_cred, &ts) == SEC_E_OK) {
+        return true;
+    }
+#endif
     SCHANNEL_CRED sc;
     memset(&sc, 0, sizeof(sc));
     sc.dwVersion = SCHANNEL_CRED_VERSION;
@@ -452,10 +477,13 @@ static bool win_tls_handshake(smtp_conn_t *c, const char *host, bool is_ip, cons
     sc.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
 #endif
     sc.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+    return AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
+                                     NULL, &sc, NULL, NULL, out_cred, &ts) == SEC_E_OK;
+}
 
+static bool win_tls_handshake(smtp_conn_t *c, const char *host, bool is_ip, const ash_smtp_cfg_t *cfg) {
     TimeStamp ts;
-    if (AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND,
-                                  NULL, &sc, NULL, NULL, &c->cred, &ts) != SEC_E_OK) {
+    if (!win_acquire_client_cred(&c->cred)) {
         return false;
     }
     c->has_cred = true;
@@ -629,10 +657,11 @@ static bool win_tls_renegotiate(smtp_conn_t *c) {
                   ISC_REQ_MANUAL_CRED_VALIDATION;
     TimeStamp ts;
     bool initial_step = true;
+    bool need_recv = false;
     SECURITY_STATUS st = SEC_I_CONTINUE_NEEDED;
 
     while ((st == SEC_I_CONTINUE_NEEDED) || (st == SEC_E_INCOMPLETE_MESSAGE)) {
-        if ((st == SEC_E_INCOMPLETE_MESSAGE) || (!initial_step && (c->enc_len == 0u))) {
+        if (need_recv) {
             if (c->enc_len >= c->enc_cap) {
                 if (c->enc_cap >= 262144u) return false;
                 size_t ncap = c->enc_cap * 2u;
@@ -644,13 +673,14 @@ static bool win_tls_renegotiate(smtp_conn_t *c) {
             int rd = raw_recv_some(c->sock, c->enc_buf + c->enc_len, c->enc_cap - c->enc_len);
             if (rd <= 0) return false;
             c->enc_len += (size_t)rd;
+            need_recv = false;
         }
 
         SecBuffer in_bufs[2];
         SecBufferDesc in_desc;
-        in_bufs[0].pvBuffer   = initial_step ? NULL : c->enc_buf;
-        in_bufs[0].cbBuffer   = initial_step ? 0u : (unsigned long)c->enc_len;
-        in_bufs[0].BufferType = initial_step ? SECBUFFER_EMPTY : SECBUFFER_TOKEN;
+        in_bufs[0].pvBuffer   = c->enc_buf;
+        in_bufs[0].cbBuffer   = (unsigned long)c->enc_len;
+        in_bufs[0].BufferType = SECBUFFER_TOKEN;
         in_bufs[1].pvBuffer   = NULL;
         in_bufs[1].cbBuffer   = 0u;
         in_bufs[1].BufferType = SECBUFFER_EMPTY;
@@ -667,12 +697,16 @@ static bool win_tls_renegotiate(smtp_conn_t *c) {
         out_desc.cBuffers      = 1u;
         out_desc.pBuffers      = out_bufs;
 
+        const bool pass_null_input = initial_step && (c->enc_len == 0u);
+        initial_step = false;
+
         DWORD out_flags = 0u;
         st = InitializeSecurityContextW(&c->cred, &c->ctxt, NULL, flags, 0u, 0u,
-                                        &in_desc, 0u, &c->ctxt, &out_desc, &out_flags, &ts);
+                                        pass_null_input ? NULL : &in_desc, 0u, NULL,
+                                        &out_desc, &out_flags, &ts);
         if (st == SEC_E_INCOMPLETE_MESSAGE) {
             if (out_bufs[0].pvBuffer != NULL) FreeContextBuffer(out_bufs[0].pvBuffer);
-            initial_step = false;
+            need_recv = pass_null_input ? (c->enc_len == 0u) : true;
             continue;
         }
         if ((out_bufs[0].cbBuffer > 0u) && (out_bufs[0].pvBuffer != NULL)) {
@@ -685,7 +719,7 @@ static bool win_tls_renegotiate(smtp_conn_t *c) {
         if ((st != SEC_E_OK) && (st != SEC_I_CONTINUE_NEEDED)) {
             return false;
         }
-        if (!initial_step) {
+        if (!pass_null_input) {
             if ((in_bufs[1].BufferType == SECBUFFER_EXTRA) && (in_bufs[1].cbBuffer > 0u) &&
                 (in_bufs[1].cbBuffer <= c->enc_len)) {
                 memmove(c->enc_buf, c->enc_buf + (c->enc_len - in_bufs[1].cbBuffer), in_bufs[1].cbBuffer);
@@ -694,7 +728,9 @@ static bool win_tls_renegotiate(smtp_conn_t *c) {
                 c->enc_len = 0u;
             }
         }
-        initial_step = false;
+        if ((st == SEC_I_CONTINUE_NEEDED) && (c->enc_len == 0u)) {
+            need_recv = true;
+        }
     }
     return st == SEC_E_OK;
 }
@@ -736,7 +772,7 @@ static bool smtp_tls_fill_rx_win(smtp_conn_t *c) {
                         extra     = (size_t)bufs[i].cbBuffer;
                     }
                 }
-                if ((st == SEC_E_OK) && (got > 0u)) {
+                if (got > 0u) {
                     if ((plain == NULL) || (got > sizeof(c->rx_buf))) return false;
                     memcpy(c->rx_buf, plain, got);
                     c->rx_pos = 0u;
@@ -750,7 +786,6 @@ static bool smtp_tls_fill_rx_win(smtp_conn_t *c) {
                 }
                 if (st == SEC_I_RENEGOTIATE) {
                     if (!win_tls_renegotiate(c)) return false;
-                    continue;
                 }
                 if (got > 0u) {
                     return true;

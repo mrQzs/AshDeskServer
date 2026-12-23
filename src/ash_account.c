@@ -216,6 +216,7 @@ struct ash_account_svc_s {
     bool              dirty_manifest;
     bool              dirty_global;
     uint64_t          dirty_shards[4];
+    uint64_t          shard_dirty_gen[ASH_SHARD_COUNT];
     uint64_t          manifest_disk_bytes;
     uint64_t          global_disk_bytes;
     uint64_t          shard_disk_bytes[ASH_SHARD_COUNT];
@@ -326,6 +327,7 @@ static uint8_t shard_index_for_email(const char *email_norm) {
 
 static void mark_shard_dirty_locked(ash_account_svc_t *svc, uint8_t shard_id) {
     svc->dirty_shards[shard_id >> 6u] |= (1ULL << (shard_id & 63u));
+    svc->shard_dirty_gen[shard_id] = svc->mut_gen;
 }
 
 static bool is_shard_dirty(const uint64_t dirty_shards[4], uint8_t shard_id) {
@@ -1643,7 +1645,9 @@ static bool persist_snapshot(ash_account_svc_t *svc, bool force_disk) {
     for (uint32_t s = 0u; s < ASH_SHARD_COUNT; ++s) {
         if (is_shard_dirty(written_shards, (uint8_t)s)) {
             svc->shard_disk_bytes[s] = (uint64_t)shard_bufs[s].len;
-            clear_shard_dirty_locked(svc, (uint8_t)s);
+            if (svc->shard_dirty_gen[s] <= snap_gen) {
+                clear_shard_dirty_locked(svc, (uint8_t)s);
+            }
         }
     }
     if (man_written || glob_written || any_dirty_shard(written_shards)) {

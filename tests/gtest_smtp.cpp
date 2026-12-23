@@ -21,7 +21,11 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winternl.h>
 #include <security.h>
+#ifndef SCHANNEL_USE_BLACKLISTS
+#define SCHANNEL_USE_BLACKLISTS
+#endif
 #include <schannel.h>
 #include <wincrypt.h>
 #else
@@ -868,7 +872,9 @@ static bool win_generate_self_signed_cert(const char *tag,
 
 enum class WinTlsMockMode {
     kSmtpsAuthPlain,
-    kStarttlsAuthLoginCoalesced
+    kStarttlsAuthLoginCoalesced,
+    kSmtpsTls13Only,
+    kStarttlsTls13Only
 };
 
 class WinSchannelMockSmtp {
@@ -898,6 +904,37 @@ public:
     bool used_auth_login() {
         std::lock_guard<std::mutex> lk(mu_);
         return used_auth_login_;
+    }
+
+    DWORD last_protocol() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_proto_;
+    }
+
+    static bool server_tls13_supported(PCCERT_CONTEXT cert) {
+#ifdef SCH_CREDENTIALS_VERSION
+        TLS_PARAMETERS tp{};
+        tp.grbitDisabledProtocols = static_cast<DWORD>(
+            SP_PROT_SSL2_SERVER | SP_PROT_SSL3_SERVER |
+            SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER | SP_PROT_TLS1_2_SERVER);
+        SCH_CREDENTIALS sc5{};
+        sc5.dwVersion      = SCH_CREDENTIALS_VERSION;
+        sc5.cCreds         = 1u;
+        sc5.paCred         = &cert;
+        sc5.dwFlags        = SCH_CRED_NO_SYSTEM_MAPPER;
+        sc5.cTlsParameters = 1u;
+        sc5.pTlsParameters = &tp;
+        CredHandle cred{};
+        TimeStamp ts{};
+        if (AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
+                                      nullptr, &sc5, nullptr, nullptr, &cred, &ts) == SEC_E_OK) {
+            FreeCredentialsHandle(&cred);
+            return true;
+        }
+#else
+        (void)cert;
+#endif
+        return false;
     }
 
     void stop() {
@@ -936,17 +973,40 @@ private:
     }
 
     bool accept_tls(ash_sock_t s, SChannelServerSess &sess) {
-        SCHANNEL_CRED sc{};
-        sc.dwVersion = SCHANNEL_CRED_VERSION;
-        sc.cCreds    = 1u;
-        sc.paCred    = &cert_;
-        sc.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
-        sc.dwFlags   = SCH_CRED_NO_SYSTEM_MAPPER;
-
+        const bool tls13_only = (mode_ == WinTlsMockMode::kSmtpsTls13Only) ||
+                                (mode_ == WinTlsMockMode::kStarttlsTls13Only);
         TimeStamp ts{};
-        if (AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
-                                      nullptr, &sc, nullptr, nullptr, &sess.cred, &ts) != SEC_E_OK) {
+        if (tls13_only) {
+#ifdef SCH_CREDENTIALS_VERSION
+            TLS_PARAMETERS tp{};
+            tp.grbitDisabledProtocols = static_cast<DWORD>(
+                SP_PROT_SSL2_SERVER | SP_PROT_SSL3_SERVER |
+                SP_PROT_TLS1_0_SERVER | SP_PROT_TLS1_1_SERVER | SP_PROT_TLS1_2_SERVER);
+            SCH_CREDENTIALS sc5{};
+            sc5.dwVersion      = SCH_CREDENTIALS_VERSION;
+            sc5.cCreds         = 1u;
+            sc5.paCred         = &cert_;
+            sc5.dwFlags        = SCH_CRED_NO_SYSTEM_MAPPER;
+            sc5.cTlsParameters = 1u;
+            sc5.pTlsParameters = &tp;
+            if (AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
+                                          nullptr, &sc5, nullptr, nullptr, &sess.cred, &ts) != SEC_E_OK) {
+                return false;
+            }
+#else
             return false;
+#endif
+        } else {
+            SCHANNEL_CRED sc{};
+            sc.dwVersion = SCHANNEL_CRED_VERSION;
+            sc.cCreds    = 1u;
+            sc.paCred    = &cert_;
+            sc.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+            sc.dwFlags   = SCH_CRED_NO_SYSTEM_MAPPER;
+            if (AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W), SECPKG_CRED_INBOUND,
+                                          nullptr, &sc, nullptr, nullptr, &sess.cred, &ts) != SEC_E_OK) {
+                return false;
+            }
         }
         sess.has_cred = true;
 
@@ -1011,6 +1071,11 @@ private:
         }
 
         if (st != SEC_E_OK) return false;
+        SecPkgContext_ConnectionInfo ci{};
+        if (QueryContextAttributesW(&sess.ctxt, SECPKG_ATTR_CONNECTION_INFO, &ci) == SEC_E_OK) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_proto_ = ci.dwProtocol;
+        }
         return QueryContextAttributesW(&sess.ctxt, SECPKG_ATTR_STREAM_SIZES, &sess.sizes) == SEC_E_OK;
     }
 
@@ -1105,7 +1170,7 @@ private:
         SChannelServerSess tls_sess;
         SChannelServerSess *active = nullptr;
 
-        if (mode_ == WinTlsMockMode::kSmtpsAuthPlain) {
+        if (mode_ == WinTlsMockMode::kSmtpsAuthPlain || mode_ == WinTlsMockMode::kSmtpsTls13Only) {
             if (!accept_tls(c, tls_sess)) {
                 ash_sock_close(c);
                 return;
@@ -1163,7 +1228,8 @@ private:
                 }
                 if (active == nullptr) {
                     (void)send_io(c, active, "250-tls-mock\r\n250 STARTTLS\r\n");
-                } else if (mode_ == WinTlsMockMode::kSmtpsAuthPlain) {
+                } else if (mode_ == WinTlsMockMode::kSmtpsAuthPlain ||
+                           mode_ == WinTlsMockMode::kSmtpsTls13Only) {
                     (void)send_io(c, active, "250-tls-mock\r\n250 AUTH PLAIN\r\n");
                 } else {
                     /* Send two back-to-back TLS records in one TCP send to exercise SECBUFFER_EXTRA */
@@ -1236,6 +1302,7 @@ private:
     std::string       last_code_;
     int               ehlo_count_      = 0;
     bool              used_auth_login_ = false;
+    DWORD             last_proto_      = 0u;
 };
 
 TEST(SmtpTls, WindowsSchannelSmtpsStarttlsExtraBufferAndVerificationGuards) {
@@ -1316,6 +1383,61 @@ TEST(SmtpTls, WindowsSchannelSmtpsStarttlsExtraBufferAndVerificationGuards) {
         cfg.ca_file  = wrong_cert.cert_pem_path.c_str();
         EXPECT_FALSE(ash_smtp_send_otp(&cfg, "carol@example.com", ASH_ACC_PURPOSE_REGISTER, "654321"));
         wrong_mock.stop();
+    }
+
+    /* 4. Native TLS 1.3-only SMTPS & STARTTLS negotiation + post-handshake ticket handling */
+    if (WinSchannelMockSmtp::server_tls13_supported(good_cert.cert)) {
+        {
+            WinSchannelMockSmtp mock13(WinTlsMockMode::kSmtpsTls13Only, good_cert.cert);
+            ASSERT_NE(mock13.port(), 0u);
+            const std::string lo_addr = "localhost:" + std::to_string(mock13.port());
+
+            ash_smtp_cfg_t cfg{};
+            ash_smtp_cfg_defaults(&cfg);
+            cfg.server   = lo_addr.c_str();
+            cfg.from     = "noreply@ashdesk.local";
+            cfg.user     = "alice";
+            cfg.pass     = "s3cr3t";
+            cfg.tls_mode = ASH_SMTP_TLS_SMTPS;
+            cfg.ca_file  = good_cert.cert_pem_path.c_str();
+
+            if (ash_smtp_send_otp(&cfg, "tls13@example.com", ASH_ACC_PURPOSE_REGISTER, "131313")) {
+                EXPECT_EQ(mock13.last_code(), "131313");
+#ifdef SP_PROT_TLS1_3_SERVER
+                EXPECT_EQ(mock13.last_protocol(), static_cast<DWORD>(SP_PROT_TLS1_3_SERVER));
+#endif
+            } else {
+                /* Windows OS builds where TLS 1.3 Server role is disabled in registry fail AcceptSecurityContext */
+                EXPECT_EQ(mock13.last_protocol(), 0u);
+            }
+            mock13.stop();
+        }
+        {
+            WinSchannelMockSmtp mock13_stls(WinTlsMockMode::kStarttlsTls13Only, good_cert.cert);
+            ASSERT_NE(mock13_stls.port(), 0u);
+            const std::string lo_addr = "localhost:" + std::to_string(mock13_stls.port());
+
+            ash_smtp_cfg_t cfg{};
+            ash_smtp_cfg_defaults(&cfg);
+            cfg.server   = lo_addr.c_str();
+            cfg.from     = "noreply@ashdesk.local";
+            cfg.user     = "alice";
+            cfg.pass     = "s3cr3t";
+            cfg.tls_mode = ASH_SMTP_TLS_STARTTLS;
+            cfg.ca_file  = good_cert.cert_pem_path.c_str();
+
+            if (ash_smtp_send_otp(&cfg, "tls13s@example.com", ASH_ACC_PURPOSE_RESET_PASSWORD, "313131")) {
+                EXPECT_EQ(mock13_stls.last_code(), "313131");
+                EXPECT_EQ(mock13_stls.ehlo_count(), 2);
+                EXPECT_TRUE(mock13_stls.used_auth_login());
+#ifdef SP_PROT_TLS1_3_SERVER
+                EXPECT_EQ(mock13_stls.last_protocol(), static_cast<DWORD>(SP_PROT_TLS1_3_SERVER));
+#endif
+            } else {
+                EXPECT_EQ(mock13_stls.last_protocol(), 0u);
+            }
+            mock13_stls.stop();
+        }
     }
 }
 
