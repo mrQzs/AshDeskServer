@@ -296,12 +296,15 @@ typedef uint64_t (*ash_acc_now_ms_fn)(void *user_ctx);
 
 typedef struct {
     const char         *db_path;
-    uint32_t            max_db_bytes;          /* Largest db file loaded or written; 0 => 256 MiB. A write that would exceed it fails (ASH_ACC_ERR_STORAGE / flush() false) and leaves the existing file untouched */
-    uint32_t            pbkdf2_iters;          /* 0 => ASH_ACC_PBKDF2_ITERS_DEF (100000) */
-    bool                allow_otp_without_smtp; /* false in prod; true when unit testing without SMTP */
-    ash_acc_send_otp_fn send_otp_fn;           /* Runs on the service's delivery thread, never on the request path; failures only count in metrics */
-    ash_acc_otp_cb_fn   on_otp_issued;         /* Optional test observation hook; never called on decoy */
-    ash_acc_now_ms_fn   now_ms_fn;             /* NULL => ash_wall_ms() */
+    uint64_t            max_db_bytes;            /* Total on-disk cap across <db_path>.shards/ (0 => unbounded) */
+    uint32_t            max_devices_per_account; /* Per-account active device cap (0 => unbounded) */
+    uint32_t            max_sync_dev_items;      /* Per-account sync device slot cap (0 => unbounded) */
+    uint32_t            max_sync_sec_items;      /* Per-account sync secret slot cap (0 => unbounded) */
+    uint32_t            pbkdf2_iters;            /* 0 => ASH_ACC_PBKDF2_ITERS_DEF (100000) */
+    bool                allow_otp_without_smtp;  /* false in prod; true when unit testing without SMTP */
+    ash_acc_send_otp_fn send_otp_fn;             /* Runs on the service's delivery thread, never on the request path; failures only count in metrics */
+    ash_acc_otp_cb_fn   on_otp_issued;           /* Optional test observation hook; never called on decoy */
+    ash_acc_now_ms_fn   now_ms_fn;               /* NULL => ash_wall_ms() */
     void               *user_ctx;
 } ash_account_cfg_t;
 
@@ -309,13 +312,13 @@ typedef struct ash_account_svc_s ash_account_svc_t;
 
 void ash_account_cfg_defaults(ash_account_cfg_t *cfg);
 
-/* Creates account service and loads existing db_path if present.
- * Fails closed (returns NULL) if an existing db_path has invalid header/version/SHA-256 tail. */
+/* Creates account service and loads existing <db_path>.shards/ store (or auto-migrates legacy ASHA file).
+ * Fails closed (returns NULL) if existing store/file has invalid header/version/SHA-256 tail. */
 ash_account_svc_t *ash_account_create(const ash_account_cfg_t *cfg);
 void               ash_account_destroy(ash_account_svc_t *svc);
 
-/* Flushes pending dirty state atomically (.tmp + fsync + replace). Returns false without touching the file
- * if the snapshot would exceed cfg.max_db_bytes. */
+/* Flushes pending dirty shards/global state atomically (.tmp + fsync + replace). Returns false without
+ * touching disk if projected total size would exceed cfg.max_db_bytes (when > 0). */
 bool ash_account_flush(ash_account_svc_t *svc);
 /* Checks 1s sync-dirty and 5min soft-dirty debounce windows and flushes if elapsed. */
 void ash_account_tick(ash_account_svc_t *svc);

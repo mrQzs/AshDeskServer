@@ -403,12 +403,20 @@ TEST(SyncSecrets, VariableSlotsEpochGateAndAuthenticatedClearWipesCiphertext) {
 
     ASSERT_TRUE(ash_account_flush(svc));
 
-    /* Verify marker bytes ARE in accounts.db prior to clear */
-    {
-        std::ifstream ifs(db_file, std::ios::binary);
-        const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        EXPECT_NE(raw.find(marker), std::string::npos);
-    }
+    /* Verify marker bytes ARE in sharded store prior to clear */
+    auto shards_contain = [&](const std::string &needle) -> bool {
+        const fs::path dir(db_file.string() + ".shards");
+        std::error_code dir_ec;
+        if (!fs::exists(dir, dir_ec) || !fs::is_directory(dir, dir_ec)) return false;
+        for (const auto &entry : fs::directory_iterator(dir, dir_ec)) {
+            if (!entry.is_regular_file(dir_ec)) continue;
+            std::ifstream ifs(entry.path(), std::ios::binary);
+            const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            if (raw.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(shards_contain(marker));
 
     /* Authenticated DELETE /api/v1/sync/secrets with valid auth_verifier wipes all ciphertexts & bumps sec_key_epoch */
     const HttpResp r_del = http_call(port, "DELETE", "/api/v1/sync/secrets",
@@ -423,16 +431,13 @@ TEST(SyncSecrets, VariableSlotsEpochGateAndAuthenticatedClearWipesCiphertext) {
     EXPECT_EQ(json_get_u64(r_pull.body, "sec_key_epoch"), 2ULL);
     EXPECT_NE(r_pull.body.find("\"items\":[]"), std::string::npos);
 
-    /* Verify persisted accounts.db on disk no longer contains ANY original secret ciphertext bytes */
-    {
-        std::ifstream ifs(db_file, std::ios::binary);
-        const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        EXPECT_EQ(raw.find(marker), std::string::npos);
-    }
+    /* Verify persisted shards on disk no longer contain ANY original secret ciphertext bytes */
+    EXPECT_FALSE(shards_contain(marker));
 
     ash_http_account_stop(http);
     ash_account_destroy(svc);
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
 }
 
 TEST(SyncSecrets, RotatedItemsNewSecretIdsQuotaEvictionCursorAndAshaReload) {
@@ -441,12 +446,14 @@ TEST(SyncSecrets, RotatedItemsNewSecretIdsQuotaEvictionCursorAndAshaReload) {
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_secrets_full.db";
     std::error_code ec;
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
     const std::string db_str = db_file.string();
 
     SecCtx ctx;
     ash_account_cfg_t cfg{};
     ash_account_cfg_defaults(&cfg);
     cfg.db_path                = db_str.c_str();
+    cfg.max_sync_sec_items     = ASH_SYNC_SEC_MAX_ITEMS;
     cfg.pbkdf2_iters           = 1000u;
     cfg.allow_otp_without_smtp = true;
     cfg.on_otp_issued          = sec_otp_cb;
@@ -671,6 +678,91 @@ TEST(SyncSecrets, RotatedItemsNewSecretIdsQuotaEvictionCursorAndAshaReload) {
     ash_http_account_stop(http);
     ash_account_destroy(svc2);
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
+}
+
+TEST(SyncSecrets, UnboundedDefaultAllowsOver512SecretsAcrossRestart) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_secrets_over512.db";
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
+    const std::string db_str = db_file.string();
+
+    SecCtx ctx;
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    EXPECT_EQ(cfg.max_sync_sec_items, 0u);
+    cfg.db_path                = db_str.c_str();
+    cfg.pbkdf2_iters           = 100u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = sec_otp_cb;
+    cfg.now_ms_fn              = sec_now_cb;
+    cfg.user_ctx               = &ctx;
+
+    ash_acc_auth_result_t authA{};
+    ash_acc_err_detail_t detail{};
+    const std::vector<uint8_t> ct(64u, 0x3Cu);
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        uint32_t cd = 0u, ttl = 0u;
+        ASSERT_EQ(ash_account_send_code(svc, "198.51.100.1", "over512sec@example.com",
+                                        ASH_ACC_PURPOSE_REGISTER, &cd, &ttl, &detail),
+                  ASH_ACC_OK);
+        const ash_acc_kdf_t kdf = make_kdf(0x21u);
+        uint8_t ver[ASH_ACC_VERIFIER_LEN];
+        std::memset(ver, 0x44u, sizeof(ver));
+        const uint8_t env[16] = { 1, 2, 3 };
+        const auto dA = make_dev("dev-sec-a", "WinA");
+        ASSERT_EQ(ash_account_register(svc, "198.51.100.1", "over512sec@example.com", ctx.last_code.c_str(),
+                                       &kdf, ver, env, sizeof(env), 1u, &dA, true, &authA, &detail),
+                  ASH_ACC_OK);
+
+        uint8_t proof_v[32];
+        std::memset(proof_v, 0x9Au, sizeof(proof_v));
+        uint32_t out_ep = 0u;
+        ASSERT_EQ(ash_account_put_secrets_envelope(svc, authA.access_token, 1u, false, 0u, &kdf,
+                                                   env, sizeof(env), env, sizeof(env), proof_v,
+                                                   false, nullptr, nullptr, nullptr, 0u, &out_ep, &detail),
+                  ASH_ACC_OK);
+
+        for (uint32_t i = 0u; i < 600u; ++i) {
+            uint8_t sid[16]{};
+            ash_put_be32(sid, i + 1u);
+            ash_sync_sec_put_result_t res{};
+            ASSERT_EQ(ash_account_put_secret(svc, authA.access_token, sid, 0ULL, false, 0ULL,
+                                             "unbounded", 1u, false, ct.data(),
+                                             static_cast<uint16_t>(ct.size()), &res, &detail),
+                      ASH_ACC_OK) << "secret " << i;
+        }
+        ASSERT_TRUE(ash_account_flush(svc));
+        ash_account_destroy(svc);
+    }
+
+    {
+        ash_account_svc_t *svc2 = ash_account_create(&cfg);
+        ASSERT_NE(svc2, nullptr);
+        std::vector<ash_sync_sec_view_t> page(256u);
+        uint64_t cursor = 0ULL;
+        uint64_t srv_seq = 0ULL;
+        size_t total = 0u;
+        bool has_more = false;
+        do {
+            size_t cnt = 0u;
+            ASSERT_EQ(ash_account_pull_secrets(svc2, authA.access_token, cursor, 256u, nullptr,
+                                               &srv_seq, nullptr, &has_more, page.data(), page.size(), &cnt, &detail),
+                      ASH_ACC_OK);
+            total += cnt;
+            if (cnt > 0u) cursor = page[cnt - 1u].sync_seq;
+        } while (has_more);
+        EXPECT_EQ(srv_seq, 600ULL);
+        EXPECT_EQ(total, 600u);
+        ash_account_destroy(svc2);
+    }
+
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
 }
 
 /* Disabled by decision (F15-5, option A): the envelope proof is a rotating bearer credential, not a challenge-response,

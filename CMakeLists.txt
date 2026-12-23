@@ -60,11 +60,12 @@ target_compile_options(ash_core PRIVATE "$<$<COMPILE_LANGUAGE:C>:${ASH_WARN}>")
 
 if(WIN32)
   target_compile_definitions(ash_core PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-  target_link_libraries(ash_core PUBLIC ws2_32 bcrypt advapi32)
+  target_link_libraries(ash_core PUBLIC ws2_32 bcrypt advapi32 secur32 crypt32)
 else()
   find_package(Threads REQUIRED)
+  find_package(OpenSSL REQUIRED)
   target_compile_definitions(ash_core PUBLIC _GNU_SOURCE _POSIX_C_SOURCE=200809L)
-  target_link_libraries(ash_core PUBLIC Threads::Threads)
+  target_link_libraries(ash_core PUBLIC Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
 add_executable(ash_server src/main_server.c)
@@ -108,6 +109,8 @@ if(WIN32)
   set(ASH_GTEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/googletest")
   if(NOT EXISTS "${ASH_GTEST_DIR}/lib/gtest.lib" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../AshDesk/third_party/googletest/lib/gtest.lib")
     set(ASH_GTEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../AshDesk/third_party/googletest")
+  elseif(NOT EXISTS "${ASH_GTEST_DIR}/lib/gtest.lib" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../AshDesk/third_party/googletest/lib/gtest.lib")
+    set(ASH_GTEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../AshDesk/third_party/googletest")
   endif()
   if(EXISTS "${ASH_GTEST_DIR}/lib/gtest.lib" AND EXISTS "${ASH_GTEST_DIR}/lib/gtest_main.lib")
     add_library(GTest::gtest STATIC IMPORTED)
@@ -143,6 +146,7 @@ if(ASH_HAVE_GTEST)
     tests/gtest_sync_devices.cpp
     tests/gtest_sync_secrets.cpp
     tests/gtest_sync_settings.cpp
+    tests/gtest_smtp.cpp
     tests/gtest_e2e_server.cpp
   )
   target_link_libraries(ash_gtest PRIVATE GTest::gtest_main ash_core)

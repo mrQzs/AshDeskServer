@@ -416,6 +416,7 @@ TEST(AccountHttpEndpoints, AllTwelveRestRoutesAndMetaTermsPrivacyMetricsWorkEndT
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_http_acc.db";
     std::error_code ec;
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
     const std::string db_str = db_file.string();
 
     MockSmtpServer smtp(0u);
@@ -588,6 +589,7 @@ TEST(AccountHttpEndpoints, AllTwelveRestRoutesAndMetaTermsPrivacyMetricsWorkEndT
     ash_server_destroy(srv);
     smtp.stop();
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
 }
 
 TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOversizedBodyOrSpoofedXff) {
@@ -641,6 +643,7 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
     const fs::path db_slow = fs::temp_directory_path() / "ash_gtest_http_slow.db";
     std::error_code ec;
     fs::remove(db_slow, ec);
+    fs::remove_all(fs::path(db_slow.string() + ".shards"), ec);
     const std::string db_slow_str = db_slow.string();
 
     MockSmtpServer slow_smtp(2500u);
@@ -710,6 +713,7 @@ TEST(AccountHttpSecurityAndConcurrency, SlowSmtpDoesNotBlockPreloginAndRejectsOv
     ash_server_destroy(srv);
     slow_smtp.stop();
     fs::remove(db_slow, ec);
+    fs::remove_all(fs::path(db_slow.string() + ".shards"), ec);
 
     /* 3. Spoofed XFF when trust_loopback_proxy == false + E2E HTTP reset-password/verify & commit */
     struct ResetCtx {
@@ -1141,6 +1145,7 @@ TEST(AccountHttpHardening, MetricsAreNotOnTheAccountPortAndBothListenersDefaultT
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_http_expose.db";
     std::error_code ec;
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
     const std::string db_str = db_file.string();
 
     ash_server_cfg_t cfg{};
@@ -1174,6 +1179,7 @@ TEST(AccountHttpHardening, MetricsAreNotOnTheAccountPortAndBothListenersDefaultT
 
     ash_server_destroy(srv);
     fs::remove(db_file, ec);
+    fs::remove_all(fs::path(db_file.string() + ".shards"), ec);
     if (lan.empty()) GTEST_SKIP() << "host has no non-loopback IPv4 address to probe";
 }
 
@@ -1277,4 +1283,75 @@ TEST(AccountHttpHardening, SeededMutationsOfValidRequestsNeverCrashOrAnswer5xx) 
 
     EXPECT_EQ(http_call(env.port, "GET", "/api/v1/account/meta", "").status, 200);
     EXPECT_EQ(env.login("mut@example.com", 0x22u, "10.72.0.1").status, 200);
+}
+
+TEST(AccountHttpScalability, ListDevicesHandlesOver32DevicesWithoutOutOfBoundsRead) {
+    ASSERT_TRUE(ash_net_init());
+    StandaloneHttpAccount env;
+    ASSERT_NE(env.port, 0u);
+
+    const HttpResp reg = env.register_account("devs40@example.com", 0x33u, "10.80.0.1");
+    ASSERT_EQ(reg.status, 200);
+    const std::string token = json_get_str(reg.body, "access_token");
+    ASSERT_FALSE(token.empty());
+
+    uint8_t ver[32];
+    std::memset(ver, 0x33u, sizeof(ver));
+    for (int i = 1; i < 40; ++i) {
+        const std::string did = "extra-dev-" + std::to_string(i);
+        const std::string ip  = "10.80." + std::to_string(i / 200 + 1) + "." + std::to_string(i % 200 + 1);
+        const HttpResp lr = http_call(
+            env.port, "POST", "/api/v1/account/login",
+            "{\"email\":\"devs40@example.com\",\"auth_verifier\":\"" + to_b64(ver, 32u) + "\","
+            "\"device\":" + StandaloneHttpAccount::device_json(did) + ",\"keep_signed_in\":true}",
+            StandaloneHttpAccount::xff(ip));
+        ASSERT_EQ(lr.status, 200) << "device " << i;
+    }
+
+    const HttpResp resp = http_call(env.port, "GET", "/api/v1/account/devices", "",
+                                    "Authorization: Bearer " + token + "\r\n");
+    ASSERT_EQ(resp.status, 200);
+    EXPECT_NE(resp.body.find("\"extra-dev-39\""), std::string::npos);
+}
+
+TEST(AccountHttpScalability, RotateCfgKeyHandlesOver512Devices) {
+    ASSERT_TRUE(ash_net_init());
+    StandaloneHttpAccount env;
+    ASSERT_NE(env.port, 0u);
+
+    const HttpResp reg = env.register_account("rot513@example.com", 0x44u, "10.81.0.1");
+    ASSERT_EQ(reg.status, 200);
+    const std::string token = json_get_str(reg.body, "access_token");
+    ASSERT_FALSE(token.empty());
+
+    const uint8_t ct[8] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+    for (uint32_t i = 0u; i < 513u; ++i) {
+        uint8_t id[16]{};
+        ash_put_be32(id, i + 1u);
+        ASSERT_EQ(ash_account_sync_seed_dev(env.svc, token.c_str(), id, ct, sizeof(ct), nullptr, nullptr),
+                  ASH_ACC_OK);
+    }
+
+    const uint8_t new_env[8] = { 9u, 8u, 7u, 6u, 5u, 4u, 3u, 2u };
+    const std::string b64_ct = to_b64(ct, sizeof(ct));
+    std::string body = "{\"base_cfg_epoch\":1,\"base_dev_sync_seq\":513,\"base_basic_version\":0,"
+                       "\"base_advanced_version\":0,\"cfg_key_envelope\":\"" + to_b64(new_env, sizeof(new_env)) +
+                       "\",\"devices\":[";
+    for (uint32_t i = 0u; i < 513u; ++i) {
+        uint8_t id[16]{};
+        ash_put_be32(id, i + 1u);
+        char hex[33]{};
+        ash_hex_encode(id, 16u, hex);
+        if (i > 0u) body += ",";
+        body += "{\"record_id\":\"";
+        body += hex;
+        body += "\",\"ciphertext_b64\":\"";
+        body += b64_ct;
+        body += "\",\"deleted\":false}";
+    }
+    body += "]}";
+
+    const HttpResp resp = http_call(env.port, "POST", "/api/v1/sync/rotate-cfg-key", body,
+                                    "Authorization: Bearer " + token + "\r\n");
+    EXPECT_EQ(resp.status, 200) << resp.body;
 }

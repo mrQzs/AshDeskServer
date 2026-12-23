@@ -172,9 +172,11 @@ std::string header_find_ci(const std::string &headers, const std::string &name) 
 TEST(SyncSettings, BasicAndAdvancedVariableSlotsIndependentCasAndDeviceNameLookup) {
     ASSERT_TRUE(ash_net_init());
     namespace fs = std::filesystem;
-    const fs::path db_path = fs::temp_directory_path() / "ash_gtest_sync_settings_basic.asha";
+    const fs::path db_path     = fs::temp_directory_path() / "ash_gtest_sync_settings_basic.asha";
+    const fs::path shards_path = fs::path(db_path.string() + ".shards");
     std::error_code ec;
     fs::remove(db_path, ec);
+    fs::remove_all(shards_path, ec);
 
     CfgTestCtx ctx;
     ash_account_cfg_t cfg{};
@@ -330,14 +332,17 @@ TEST(SyncSettings, BasicAndAdvancedVariableSlotsIndependentCasAndDeviceNameLooku
 
     ash_account_destroy(svc2);
     fs::remove(db_path, ec);
+    fs::remove_all(shards_path, ec);
 }
 
 TEST(SyncSettings, AtomicKeyRotationEnforcesDevSyncSeqRebuildsDeviceSeqAndRejectsOldEpoch) {
     ASSERT_TRUE(ash_net_init());
     namespace fs = std::filesystem;
-    const fs::path db_path = fs::temp_directory_path() / "ash_gtest_sync_settings_rotate.asha";
+    const fs::path db_path     = fs::temp_directory_path() / "ash_gtest_sync_settings_rotate.asha";
+    const fs::path shards_path = fs::path(db_path.string() + ".shards");
     std::error_code ec;
     fs::remove(db_path, ec);
+    fs::remove_all(shards_path, ec);
 
     CfgTestCtx ctx;
     ash_account_cfg_t cfg{};
@@ -529,4 +534,5 @@ TEST(SyncSettings, AtomicKeyRotationEnforcesDevSyncSeqRebuildsDeviceSeqAndReject
 
     ash_account_destroy(svc2);
     fs::remove(db_path, ec);
+    fs::remove_all(shards_path, ec);
 }

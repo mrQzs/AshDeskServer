@@ -5,13 +5,16 @@
 #include "ash_crypto.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -108,6 +111,75 @@ std::vector<uint8_t> make_bytes(size_t n, uint8_t start_val) {
 std::vector<char> read_file_bytes(const std::filesystem::path &p) {
     std::ifstream in(p, std::ios::binary);
     return std::vector<char>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path shards_dir_for(const std::filesystem::path &db_file) {
+    return std::filesystem::path(db_file.string() + ".shards");
+}
+
+uint64_t total_db_disk_bytes(const std::filesystem::path &db_file) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = shards_dir_for(db_file);
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return 0u;
+    uint64_t total = 0u;
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec)) {
+            total += entry.file_size(ec);
+        }
+    }
+    return total;
+}
+
+std::map<std::string, std::vector<char>> snapshot_shards_dir(const std::filesystem::path &db_file) {
+    namespace fs = std::filesystem;
+    std::map<std::string, std::vector<char>> out;
+    std::error_code ec;
+    const fs::path dir = shards_dir_for(db_file);
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return out;
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec)) {
+            out[entry.path().filename().string()] = read_file_bytes(entry.path());
+        }
+    }
+    return out;
+}
+
+std::filesystem::path find_first_shard_file(const std::filesystem::path &db_file) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = shards_dir_for(db_file);
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return {};
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (entry.is_regular_file(ec) && name.rfind("shard_", 0u) == 0u) {
+            return entry.path();
+        }
+    }
+    return {};
+}
+
+bool has_any_tmp_file(const std::filesystem::path &db_file) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(fs::path(db_file.string() + ".tmp"), ec)) return true;
+    const fs::path dir = shards_dir_for(db_file);
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return false;
+    for (const auto &entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() >= 4u && name.compare(name.size() - 4u, 4u, ".tmp") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void remove_db_store(const std::filesystem::path &db_file) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove(db_file, ec);
+    fs::remove(fs::path(db_file.string() + ".tmp"), ec);
+    fs::remove_all(shards_dir_for(db_file), ec);
 }
 
 ash_acc_err_t register_account(ash_account_svc_t *svc, TestClockAndOtp &clock, const char *ip, const char *email,
@@ -669,15 +741,16 @@ TEST(AccountDevices, ListsDevicesForbidsSelfRemoveAndRevokesTargetDevice) {
 
     ash_account_destroy(svc);
 
-    /* 32-device cap: reject 33rd active device, evict >90d idle device */
+    /* Explicit 32-device cap: reject 33rd active device, evict >90d idle device */
     TestClockAndOtp clock32;
     ash_account_cfg_t cfg32{};
     ash_account_cfg_defaults(&cfg32);
-    cfg32.pbkdf2_iters           = 1000u; /* fast KDF for 33-login cap check */
-    cfg32.allow_otp_without_smtp = true;
-    cfg32.on_otp_issued          = test_otp_issued_cb;
-    cfg32.now_ms_fn              = test_now_ms_cb;
-    cfg32.user_ctx               = &clock32;
+    cfg32.max_devices_per_account = ASH_ACC_MAX_DEVICES;
+    cfg32.pbkdf2_iters            = 1000u; /* fast KDF for 33-login cap check */
+    cfg32.allow_otp_without_smtp  = true;
+    cfg32.on_otp_issued           = test_otp_issued_cb;
+    cfg32.now_ms_fn               = test_now_ms_cb;
+    cfg32.user_ctx                = &clock32;
     ash_account_svc_t *svc32 = ash_account_create(&cfg32);
     ASSERT_NE(svc32, nullptr);
 
@@ -715,10 +788,7 @@ TEST(AccountDevices, ListsDevicesForbidsSelfRemoveAndRevokesTargetDevice) {
 TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCorruptTail) {
     namespace fs = std::filesystem;
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_v1.db";
-    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_v1.db.tmp";
-    std::error_code ec;
-    fs::remove(db_file, ec);
-    fs::remove(tmp_file, ec);
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -773,8 +843,11 @@ TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCo
         ash_account_destroy(svc);
     }
 
-    EXPECT_TRUE(fs::exists(db_file));
-    EXPECT_FALSE(fs::exists(tmp_file));
+    EXPECT_TRUE(fs::exists(shards_dir_for(db_file) / "manifest.bin"));
+    EXPECT_TRUE(fs::exists(shards_dir_for(db_file) / "global.dat"));
+    const fs::path shard_file = find_first_shard_file(db_file);
+    ASSERT_FALSE(shard_file.empty());
+    EXPECT_FALSE(has_any_tmp_file(db_file));
 
     /* Reopen and verify complete recovery */
     {
@@ -814,7 +887,7 @@ TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCo
 
     /* Tamper 1 byte near tail -> must fail closed returning nullptr */
     {
-        std::fstream fs_corrupt(db_file, std::ios::binary | std::ios::in | std::ios::out);
+        std::fstream fs_corrupt(shard_file, std::ios::binary | std::ios::in | std::ios::out);
         ASSERT_TRUE(fs_corrupt.is_open());
         fs_corrupt.seekg(-10, std::ios::end);
         char b = 0;
@@ -828,16 +901,13 @@ TEST(AccountPersistence, VariableSlotsAndAtomicSnapshotSurviveRestartAndRejectCo
         EXPECT_EQ(svc_bad, nullptr);
     }
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 TEST(AccountPersistence, SynchronousWriteBeyondDbCapFailsWithStorageErrorAndKeepsPreviousFileLoadable) {
     namespace fs = std::filesystem;
-    const fs::path db_file  = fs::temp_directory_path() / "ash_gtest_accounts_cap_sync.db";
-    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_cap_sync.db.tmp";
-    std::error_code ec;
-    fs::remove(db_file, ec);
-    fs::remove(tmp_file, ec);
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_cap_sync.db";
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -861,7 +931,7 @@ TEST(AccountPersistence, SynchronousWriteBeyondDbCapFailsWithStorageErrorAndKeep
         ASSERT_EQ(register_account(svc, clock, "198.51.100.50", "first@example.com", ver, dev, &auth), ASH_ACC_OK);
         ash_account_destroy(svc);
     }
-    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+    cfg.max_db_bytes = total_db_disk_bytes(db_file);
 
     ash_account_svc_t *svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
@@ -869,19 +939,19 @@ TEST(AccountPersistence, SynchronousWriteBeyondDbCapFailsWithStorageErrorAndKeep
     /* A snapshot of exactly max_db_bytes is still accepted, matching the load side. */
     ASSERT_EQ(ash_account_login(svc, "198.51.100.51", "first@example.com", ver, &dev, true, &auth, &detail),
               ASH_ACC_OK);
-    EXPECT_EQ(fs::file_size(db_file), cfg.max_db_bytes);
-    const std::vector<char> at_cap = read_file_bytes(db_file);
+    EXPECT_EQ(total_db_disk_bytes(db_file), cfg.max_db_bytes);
+    const auto at_cap = snapshot_shards_dir(db_file);
 
     ash_acc_auth_result_t auth2{};
     EXPECT_EQ(register_account(svc, clock, "198.51.100.52", "second@example.com", ver, dev, &auth2),
               ASH_ACC_ERR_STORAGE);
-    EXPECT_EQ(read_file_bytes(db_file), at_cap);
-    EXPECT_FALSE(fs::exists(tmp_file));
+    EXPECT_EQ(snapshot_shards_dir(db_file), at_cap);
+    EXPECT_FALSE(has_any_tmp_file(db_file));
     EXPECT_FALSE(ash_account_flush(svc));
-    EXPECT_EQ(read_file_bytes(db_file), at_cap);
+    EXPECT_EQ(snapshot_shards_dir(db_file), at_cap);
     ash_account_destroy(svc);
 
-    /* The file that stayed on disk must still load under the same cap. */
+    /* The store that stayed on disk must still load under the same cap. */
     svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
     EXPECT_EQ(ash_account_login(svc, "198.51.100.53", "first@example.com", ver, &dev, true, &auth, &detail),
@@ -890,16 +960,13 @@ TEST(AccountPersistence, SynchronousWriteBeyondDbCapFailsWithStorageErrorAndKeep
               ASH_ACC_ERR_INVALID_CREDENTIALS);
     ash_account_destroy(svc);
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 TEST(AccountPersistence, DeferredFlushBeyondDbCapLeavesPreviousFileUntouchedAndLoadable) {
     namespace fs = std::filesystem;
-    const fs::path db_file  = fs::temp_directory_path() / "ash_gtest_accounts_cap_deferred.db";
-    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_cap_deferred.db.tmp";
-    std::error_code ec;
-    fs::remove(db_file, ec);
-    fs::remove(tmp_file, ec);
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_cap_deferred.db";
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -923,23 +990,23 @@ TEST(AccountPersistence, DeferredFlushBeyondDbCapLeavesPreviousFileUntouchedAndL
         ASSERT_EQ(register_account(svc, clock, "198.51.100.60", "first@example.com", ver, dev, &auth), ASH_ACC_OK);
         ash_account_destroy(svc);
     }
-    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+    cfg.max_db_bytes = total_db_disk_bytes(db_file);
 
     ash_account_svc_t *svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
     ASSERT_EQ(ash_account_login(svc, "198.51.100.61", "first@example.com", ver, &dev, true, &auth, &detail),
               ASH_ACC_OK);
-    const std::vector<char> at_cap = read_file_bytes(db_file);
+    const auto at_cap = snapshot_shards_dir(db_file);
 
-    /* The sync put is accepted into memory; the debounced flush that follows must not write an unloadable file. */
+    /* The sync put is accepted into memory; the debounced flush that follows must not write an unloadable store. */
     const auto ct = make_bytes(64u, 0x5Au);
     ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, true, ct.data(), static_cast<uint32_t>(ct.size()),
                                         nullptr),
               ASH_ACC_OK);
     clock.now_ms += 1500ULL;
     ash_account_tick(svc);
-    EXPECT_EQ(read_file_bytes(db_file), at_cap);
-    EXPECT_FALSE(fs::exists(tmp_file));
+    EXPECT_EQ(snapshot_shards_dir(db_file), at_cap);
+    EXPECT_FALSE(has_any_tmp_file(db_file));
     EXPECT_FALSE(ash_account_flush(svc));
     ash_account_destroy(svc);
 
@@ -949,7 +1016,7 @@ TEST(AccountPersistence, DeferredFlushBeyondDbCapLeavesPreviousFileUntouchedAndL
               ASH_ACC_OK);
     ash_account_destroy(svc);
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 struct DbMetrics {
@@ -966,8 +1033,7 @@ static DbMetrics db_metrics(ash_account_svc_t *svc) {
 TEST(AccountMetrics, DbBytesIsTheSnapshotFileSizeAfterEachWriteAndAfterReload) {
     namespace fs = std::filesystem;
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_size.db";
-    std::error_code ec;
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -985,39 +1051,38 @@ TEST(AccountMetrics, DbBytesIsTheSnapshotFileSizeAfterEachWriteAndAfterReload) {
 
     ash_account_svc_t *svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
-    EXPECT_FALSE(fs::exists(db_file));
+    EXPECT_FALSE(fs::exists(shards_dir_for(db_file)));
     EXPECT_EQ(db_metrics(svc).bytes, 0u);
 
     ASSERT_EQ(register_account(svc, clock, "198.51.100.70", "first@example.com", ver,
                                make_dev("dev-m1", "Studio", "111222333", "linux"), &auth),
               ASH_ACC_OK);
-    const uint64_t one = fs::file_size(db_file);
+    const uint64_t one = total_db_disk_bytes(db_file);
     EXPECT_EQ(db_metrics(svc).bytes, one);
     ASSERT_EQ(register_account(svc, clock, "198.51.100.71", "second@example.com", ver,
                                make_dev("dev-m2", "Laptop", "444555666", "linux"), &auth),
               ASH_ACC_OK);
-    const uint64_t two = fs::file_size(db_file);
+    const uint64_t two = total_db_disk_bytes(db_file);
     EXPECT_GT(two, one);
     EXPECT_EQ(db_metrics(svc).bytes, two);
     EXPECT_EQ(db_metrics(svc).failures, 0u);
     ash_account_destroy(svc);
 
-    /* A restarted service reports the file it loaded before it writes anything. */
-    const uint64_t on_disk = fs::file_size(db_file);
+    /* A restarted service reports the total disk bytes it loaded before it writes anything. */
+    const uint64_t on_disk = total_db_disk_bytes(db_file);
     svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
     EXPECT_EQ(db_metrics(svc).bytes, on_disk);
     EXPECT_EQ(db_metrics(svc).failures, 0u);
     ash_account_destroy(svc);
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 TEST(AccountMetrics, SynchronousWriteRefusedOverTheCapIsCountedAndDbBytesStaysAtTheFileOnDisk) {
     namespace fs = std::filesystem;
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_cap_sync.db";
-    std::error_code ec;
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -1041,7 +1106,7 @@ TEST(AccountMetrics, SynchronousWriteRefusedOverTheCapIsCountedAndDbBytesStaysAt
                   ASH_ACC_OK);
         ash_account_destroy(svc);
     }
-    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+    cfg.max_db_bytes = total_db_disk_bytes(db_file);
 
     ash_account_svc_t *svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
@@ -1058,14 +1123,13 @@ TEST(AccountMetrics, SynchronousWriteRefusedOverTheCapIsCountedAndDbBytesStaysAt
     EXPECT_EQ(db_metrics(svc).bytes, cfg.max_db_bytes);
     ash_account_destroy(svc);
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 TEST(AccountMetrics, DeferredFlushRefusedOverTheCapIsCountedOnceAlthoughTheRequestSucceeded) {
     namespace fs = std::filesystem;
     const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_cap_deferred.db";
-    std::error_code ec;
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -1089,7 +1153,7 @@ TEST(AccountMetrics, DeferredFlushRefusedOverTheCapIsCountedOnceAlthoughTheReque
         ASSERT_EQ(register_account(svc, clock, "198.51.100.74", "first@example.com", ver, dev, &auth), ASH_ACC_OK);
         ash_account_destroy(svc);
     }
-    cfg.max_db_bytes = static_cast<uint32_t>(fs::file_size(db_file));
+    cfg.max_db_bytes = total_db_disk_bytes(db_file);
 
     ash_account_svc_t *svc = ash_account_create(&cfg);
     ASSERT_NE(svc, nullptr);
@@ -1115,16 +1179,13 @@ TEST(AccountMetrics, DeferredFlushRefusedOverTheCapIsCountedOnceAlthoughTheReque
     EXPECT_EQ(db_metrics(svc).failures, 1u);
     ash_account_destroy(svc);
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 TEST(AccountMetrics, DeferredFlushThatCannotWriteIsCountedOnEachRetryAndDbBytesCatchesUpOnceItLands) {
     namespace fs = std::filesystem;
-    const fs::path db_file  = fs::temp_directory_path() / "ash_gtest_accounts_metrics_io.db";
-    const fs::path tmp_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_io.db.tmp";
-    std::error_code ec;
-    fs::remove(db_file, ec);
-    fs::remove_all(tmp_file, ec);
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_metrics_io.db";
+    remove_db_store(db_file);
 
     TestClockAndOtp clock;
     const std::string db_str = db_file.string();
@@ -1145,9 +1206,12 @@ TEST(AccountMetrics, DeferredFlushThatCannotWriteIsCountedOnEachRetryAndDbBytesC
     ASSERT_EQ(register_account(svc, clock, "198.51.100.76", "first@example.com", ver,
                                make_dev("dev-m1", "Studio", "111222333", "linux"), &auth),
               ASH_ACC_OK);
-    const uint64_t before = fs::file_size(db_file);
+    const uint64_t before = total_db_disk_bytes(db_file);
+    const fs::path shard_file = find_first_shard_file(db_file);
+    ASSERT_FALSE(shard_file.empty());
+    const fs::path tmp_file(shard_file.string() + ".tmp");
 
-    /* A directory where the temporary snapshot goes makes every write fail, as a full or read-only disk would. */
+    /* A directory where the temporary shard goes makes every write fail, as a full or read-only disk would. */
     ASSERT_TRUE(fs::create_directory(tmp_file));
     const auto ct = make_bytes(64u, 0x5Au);
     ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, true, ct.data(), static_cast<uint32_t>(ct.size()),
@@ -1160,18 +1224,19 @@ TEST(AccountMetrics, DeferredFlushThatCannotWriteIsCountedOnEachRetryAndDbBytesC
     clock.now_ms += 250ULL;
     ash_account_tick(svc);
     EXPECT_EQ(db_metrics(svc).failures, 2u);
-    EXPECT_EQ(fs::file_size(db_file), before);
+    EXPECT_EQ(total_db_disk_bytes(db_file), before);
 
+    std::error_code ec;
     fs::remove(tmp_file, ec);
     ASSERT_FALSE(ec);
     clock.now_ms += 250ULL;
     ash_account_tick(svc);
     EXPECT_EQ(db_metrics(svc).failures, 2u);
-    EXPECT_GT(fs::file_size(db_file), before);
-    EXPECT_EQ(db_metrics(svc).bytes, fs::file_size(db_file));
+    EXPECT_GT(total_db_disk_bytes(db_file), before);
+    EXPECT_EQ(db_metrics(svc).bytes, total_db_disk_bytes(db_file));
     ash_account_destroy(svc);
 
-    fs::remove(db_file, ec);
+    remove_db_store(db_file);
 }
 
 TEST(AccountRateLimit, ActiveLoginBackoffIsNotEvictedByAFloodOfOtherEmails) {
@@ -1220,4 +1285,381 @@ TEST(AccountRateLimit, ActiveLoginBackoffIsNotEvictedByAFloodOfOtherEmails) {
         << "victim's lockout was washed out of the table by unrelated emails";
 
     ash_account_destroy(svc);
+}
+
+TEST(AccountScalability, DefaultsAreUnboundedAndAllowOver255DevicesPerAccount) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_270devs.db";
+    remove_db_store(db_file);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    EXPECT_EQ(cfg.max_db_bytes, 0ULL);
+    EXPECT_EQ(cfg.max_devices_per_account, 0u);
+    EXPECT_EQ(cfg.max_sync_dev_items, 0u);
+    EXPECT_EQ(cfg.max_sync_sec_items, 0u);
+
+    cfg.db_path                = db_str.c_str();
+    cfg.pbkdf2_iters           = 100u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x3Au, sizeof(ver));
+    ash_acc_auth_result_t auth0{};
+    ash_acc_err_detail_t detail{};
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        ASSERT_EQ(register_account(svc, clock, "198.51.100.1", "manydevs@example.com", ver,
+                                   make_dev("dev-000", "Dev000", "100000000", "linux"), &auth0),
+                  ASH_ACC_OK);
+
+        std::string last_tok;
+        for (uint32_t i = 1u; i < 270u; ++i) {
+            char id[32]{}, ip[32]{};
+            std::snprintf(id, sizeof(id), "dev-%03u", static_cast<unsigned>(i));
+            std::snprintf(ip, sizeof(ip), "10.0.%u.%u", static_cast<unsigned>((i / 200u) + 1u),
+                          static_cast<unsigned>((i % 200u) + 1u));
+            const ash_acc_device_input_t di = make_dev(id, id, "100000001", "windows");
+            ash_acc_auth_result_t ai{};
+            ASSERT_EQ(ash_account_login(svc, ip, "manydevs@example.com", ver,
+                                        &di, true, &ai, &detail),
+                      ASH_ACC_OK) << "device " << i;
+            if (i == 269u) last_tok = ai.access_token;
+        }
+
+        std::vector<ash_acc_device_info_t> list(300u);
+        size_t cnt = 0u;
+        ASSERT_EQ(ash_account_list_devices(svc, auth0.access_token, list.data(), list.size(), &cnt, &detail),
+                  ASH_ACC_OK);
+        EXPECT_EQ(cnt, 270u);
+        ASSERT_EQ(ash_account_authenticate(svc, last_tok.c_str(), nullptr, nullptr, &detail), ASH_ACC_OK);
+        ash_account_destroy(svc);
+    }
+
+    /* Reload from ASHS shard and confirm >255 devices survived uint32_t active_slots serialization */
+    {
+        ash_account_svc_t *svc2 = ash_account_create(&cfg);
+        ASSERT_NE(svc2, nullptr);
+        std::vector<ash_acc_device_info_t> list(300u);
+        size_t cnt = 0u;
+        ASSERT_EQ(ash_account_list_devices(svc2, auth0.access_token, list.data(), list.size(), &cnt, &detail),
+                  ASH_ACC_OK);
+        EXPECT_EQ(cnt, 270u);
+        ash_account_destroy(svc2);
+    }
+
+    remove_db_store(db_file);
+}
+
+TEST(AccountScalability, IncrementalDirtyShardWritesLeaveOtherShardsUntouched) {
+    namespace fs = std::filesystem;
+    const fs::path db_file = fs::temp_directory_path() / "ash_gtest_accounts_inc_shards.db";
+    remove_db_store(db_file);
+
+    TestClockAndOtp clock;
+    const std::string db_str = db_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = db_str.c_str();
+    cfg.pbkdf2_iters           = 100u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    auto fnv_shard = [](const std::string &e) -> uint8_t {
+        uint32_t h = 2166136261u;
+        for (char ch : e) {
+            h ^= static_cast<uint8_t>(ch);
+            h *= 16777619u;
+        }
+        return static_cast<uint8_t>(h & 0xFFu);
+    };
+
+    const std::string emailA = "alpha@example.com";
+    const uint8_t shardA = fnv_shard(emailA);
+    std::string emailB;
+    uint8_t shardB = shardA;
+    for (int i = 0; i < 500; ++i) {
+        std::string cand = "beta" + std::to_string(i) + "@example.com";
+        if (fnv_shard(cand) != shardA) {
+            emailB = cand;
+            shardB = fnv_shard(cand);
+            break;
+        }
+    }
+    ASSERT_NE(shardA, shardB);
+
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x41u, sizeof(ver));
+    ash_acc_auth_result_t authA{}, authB{};
+
+    ash_account_svc_t *svc = ash_account_create(&cfg);
+    ASSERT_NE(svc, nullptr);
+    ASSERT_EQ(register_account(svc, clock, "198.51.100.10", emailA.c_str(), ver,
+                               make_dev("dA", "A", "111", "linux"), &authA),
+              ASH_ACC_OK);
+    ASSERT_EQ(register_account(svc, clock, "198.51.100.11", emailB.c_str(), ver,
+                               make_dev("dB", "B", "222", "linux"), &authB),
+              ASH_ACC_OK);
+
+    char nameA[32]{}, nameB[32]{};
+    std::snprintf(nameA, sizeof(nameA), "shard_%02x.dat", shardA);
+    std::snprintf(nameB, sizeof(nameB), "shard_%02x.dat", shardB);
+    const fs::path pathA = shards_dir_for(db_file) / nameA;
+    const fs::path pathB = shards_dir_for(db_file) / nameB;
+    const fs::path man_path = shards_dir_for(db_file) / "manifest.bin";
+    const fs::path glob_path = shards_dir_for(db_file) / "global.dat";
+    ASSERT_TRUE(fs::exists(pathA));
+    ASSERT_TRUE(fs::exists(pathB));
+
+    const auto mtimeB_before = fs::last_write_time(pathB);
+    const auto mtimeM_before = fs::last_write_time(man_path);
+    const auto mtimeG_before = fs::last_write_time(glob_path);
+    const auto bytesA_before = read_file_bytes(pathA);
+    const auto bytesB_before = read_file_bytes(pathB);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    /* Mutate ONLY account A -> ONLY shardA is rewritten; shardB, manifest, global stay untouched */
+    const auto ct = make_bytes(128u, 0x7Eu);
+    ASSERT_EQ(ash_account_sync_seed_cfg(svc, authA.access_token, false, ct.data(),
+                                        static_cast<uint32_t>(ct.size()), nullptr),
+              ASH_ACC_OK);
+    ASSERT_TRUE(ash_account_flush(svc));
+
+    EXPECT_NE(read_file_bytes(pathA), bytesA_before);
+    EXPECT_EQ(read_file_bytes(pathB), bytesB_before);
+    EXPECT_EQ(fs::last_write_time(pathB), mtimeB_before);
+    EXPECT_EQ(fs::last_write_time(man_path), mtimeM_before);
+    EXPECT_EQ(fs::last_write_time(glob_path), mtimeG_before);
+
+    ash_account_destroy(svc);
+    remove_db_store(db_file);
+}
+
+TEST(AccountScalability, LegacyAshaFileAutoMigratesToShardedStoreAndExceeds256MiB) {
+    namespace fs = std::filesystem;
+
+    /* 1. Build a minimal valid ASHA v3 snapshot on disk and verify auto-migration */
+    const fs::path leg_file = fs::temp_directory_path() / "ash_gtest_accounts_legacy_asha.db";
+    remove_db_store(leg_file);
+
+    std::vector<uint8_t> bin;
+    auto put_u8 = [&](uint8_t v) { bin.push_back(v); };
+    auto put_u16 = [&](uint16_t v) {
+        uint8_t t[2]; ash_put_be16(t, v);
+        bin.insert(bin.end(), t, t + 2);
+    };
+    auto put_u32 = [&](uint32_t v) {
+        uint8_t t[4]; ash_put_be32(t, v);
+        bin.insert(bin.end(), t, t + 4);
+    };
+    auto put_u64 = [&](uint64_t v) {
+        uint8_t t[8]; ash_put_be64(t, v);
+        bin.insert(bin.end(), t, t + 8);
+    };
+    auto put_bytes = [&](const void *p, size_t n) {
+        const auto *b = static_cast<const uint8_t *>(p);
+        bin.insert(bin.end(), b, b + n);
+    };
+    auto put_str8 = [&](const std::string &s) {
+        put_u8(static_cast<uint8_t>(s.size()));
+        put_bytes(s.data(), s.size());
+    };
+    auto put_str16 = [&](const std::string &s) {
+        put_u16(static_cast<uint16_t>(s.size()));
+        put_bytes(s.data(), s.size());
+    };
+
+    const uint8_t pre_sec[16] = { 1, 2, 3, 4 };
+    const uint8_t otp_sec[16] = { 5, 6, 7, 8 };
+    const uint8_t acc_id[16] = { 0x10u, 0x20u };
+    const ash_acc_kdf_t kdf = make_valid_kdf(0x55u);
+    uint8_t ver[ASH_ACC_VERIFIER_LEN];
+    std::memset(ver, 0x77u, sizeof(ver));
+    const uint8_t srv_salt[ASH_ACC_SRV_SALT_LEN] = { 0xAAu, 0xBBu };
+    uint8_t srv_hash[ASH_SHA256_BYTES]{};
+    ash_pbkdf2_hmac_sha256(ver, sizeof(ver), srv_salt, sizeof(srv_salt), 100u, srv_hash, sizeof(srv_hash));
+    const uint8_t env[16] = { 0x33u, 0x44u };
+
+    bin.push_back('A'); bin.push_back('S'); bin.push_back('H'); bin.push_back('A');
+    put_u32(3u); /* ASHA_VERSION = 3 */
+    put_bytes(pre_sec, 16u);
+    put_bytes(otp_sec, 16u);
+    put_u32(1u); /* account_count */
+
+    put_bytes(acc_id, 16u);
+    put_str16("legacy@example.com");
+    put_u64(1700000000000ULL);
+    put_u8(kdf.alg);
+    put_bytes(kdf.salt, 16u);
+    put_u32(kdf.m_kib);
+    put_u32(kdf.t);
+    put_u32(kdf.p);
+    put_bytes(srv_salt, 16u);
+    put_bytes(srv_hash, 32u);
+    put_u32(1u);
+    put_u16(sizeof(env));
+    put_bytes(env, sizeof(env));
+    put_u8(0u); put_u32(0u); put_u8(0u);
+    const uint8_t zeros32[32]{};
+    put_bytes(zeros32, 16u); put_u32(0u); put_u32(0u); put_u32(0u);
+    put_bytes(zeros32, 32u); put_u16(0u); put_u16(0u);
+    put_u8(0u); /* active_slots = 0 */
+    put_u64(0ULL); put_u64(0ULL); put_u32(0u); /* devs */
+    put_u8(1u); /* cfg_basic.present = 1 */
+    put_u32(1u); put_u64(7ULL); put_u16(1u); put_u64(1700000000000ULL);
+    put_str8("legacy-dev"); put_str8("mut-leg");
+    const uint8_t cfg_ct[8] = { 0xDEu, 0xADu, 0xBEu, 0xEFu };
+    put_u32(sizeof(cfg_ct)); put_bytes(cfg_ct, sizeof(cfg_ct));
+    put_u8(0u); /* cfg_advanced.present = 0 */
+    put_u64(0ULL); put_u64(0ULL); put_u32(0u); /* sec_items */
+
+    uint8_t tail[ASH_SHA256_BYTES]{};
+    ash_sha256(bin.data(), bin.size(), tail);
+    put_bytes(tail, sizeof(tail));
+
+    {
+        std::ofstream ofs(leg_file, std::ios::binary);
+        ASSERT_TRUE(ofs.is_open());
+        ofs.write(reinterpret_cast<const char *>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+
+    TestClockAndOtp clock;
+    const std::string leg_str = leg_file.string();
+    ash_account_cfg_t cfg{};
+    ash_account_cfg_defaults(&cfg);
+    cfg.db_path                = leg_str.c_str();
+    cfg.pbkdf2_iters           = 100u;
+    cfg.allow_otp_without_smtp = true;
+    cfg.on_otp_issued          = test_otp_issued_cb;
+    cfg.now_ms_fn              = test_now_ms_cb;
+    cfg.user_ctx               = &clock;
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+        EXPECT_TRUE(fs::exists(shards_dir_for(leg_file) / "manifest.bin"));
+        EXPECT_TRUE(fs::exists(shards_dir_for(leg_file) / "global.dat"));
+        EXPECT_FALSE(find_first_shard_file(leg_file).empty());
+
+        ash_acc_auth_result_t auth{};
+        ash_acc_err_detail_t detail{};
+        const ash_acc_device_input_t d_mig = make_dev("d-mig", "Migrated", "123", "linux");
+        ASSERT_EQ(ash_account_login(svc, "198.51.100.1", "legacy@example.com", ver,
+                                    &d_mig, true, &auth, &detail),
+                  ASH_ACC_OK);
+        ash_sync_cfg_view_t *view = new ash_sync_cfg_view_t{};
+        ASSERT_EQ(ash_account_get_settings(svc, auth.access_token, false, view, &detail), ASH_ACC_OK);
+        EXPECT_EQ(view->version, 7ULL);
+        EXPECT_EQ(view->ct_len, sizeof(cfg_ct));
+        EXPECT_EQ(std::memcmp(view->ct, cfg_ct, sizeof(cfg_ct)), 0);
+        delete view;
+        ash_account_destroy(svc);
+    }
+
+    /* Delete legacy file and verify migrated .shards/ loads cleanly on its own */
+    std::error_code ec;
+    {
+        /* Interrupted prior migration (partial .shards/ missing manifest.bin while legacy ASHA file remains intact)
+         * MUST re-migrate 100% of accounts instead of treating missing shards as empty */
+        const fs::path partial_dir = shards_dir_for(leg_file);
+        fs::remove(partial_dir / "manifest.bin", ec);
+        const fs::path first_sh = find_first_shard_file(leg_file);
+        ASSERT_FALSE(first_sh.empty());
+        fs::remove(first_sh, ec);
+
+        ash_account_svc_t *svc_remig = ash_account_create(&cfg);
+        ASSERT_NE(svc_remig, nullptr);
+        EXPECT_TRUE(fs::exists(partial_dir / "manifest.bin"));
+        ash_acc_kdf_t got_kdf{};
+        ash_acc_err_detail_t detail{};
+        ASSERT_EQ(ash_account_prelogin(svc_remig, "legacy@example.com", &got_kdf, &detail), ASH_ACC_OK);
+        EXPECT_EQ(std::memcmp(got_kdf.salt, kdf.salt, ASH_ACC_KDF_SALT_LEN), 0);
+        ash_account_destroy(svc_remig);
+    }
+    fs::remove(leg_file, ec);
+    {
+        ash_account_svc_t *svc2 = ash_account_create(&cfg);
+        ASSERT_NE(svc2, nullptr);
+        ash_acc_kdf_t got_kdf{};
+        ash_acc_err_detail_t detail{};
+        ASSERT_EQ(ash_account_prelogin(svc2, "legacy@example.com", &got_kdf, &detail), ASH_ACC_OK);
+        EXPECT_EQ(std::memcmp(got_kdf.salt, kdf.salt, ASH_ACC_KDF_SALT_LEN), 0);
+        ash_account_destroy(svc2);
+
+        /* Missing manifest.bin when legacy ASHA file is gone (orphaned global.dat/shards) MUST fail closed */
+        fs::remove(shards_dir_for(leg_file) / "manifest.bin", ec);
+        EXPECT_EQ(ash_account_create(&cfg), nullptr);
+    }
+    remove_db_store(leg_file);
+
+    /* 2. Exceed the old 256 MiB ASHA_MAX_DB_BYTES cap across sharded storage with max_db_bytes == 0 */
+    const fs::path big_file = fs::temp_directory_path() / "ash_gtest_accounts_over_256mib.db";
+    remove_db_store(big_file);
+    const std::string big_str = big_file.string();
+    cfg.db_path      = big_str.c_str();
+    cfg.pbkdf2_iters = 10u;
+
+    const std::vector<uint8_t> big_cfg_ct(ASH_SYNC_CFG_CT_MAX, 0xA5u);
+    const std::vector<uint8_t> big_dev_ct(ASH_SYNC_DEV_CT_MAX, 0x5Au);
+
+    {
+        ash_account_svc_t *svc = ash_account_create(&cfg);
+        ASSERT_NE(svc, nullptr);
+
+        /* 260 accounts * (~64 KiB settings + 250 * 4 KiB dev items = ~1.06 MiB) > 268 MiB */
+        for (uint32_t u = 0u; u < 260u; ++u) {
+            char email[64]{}, ip[32]{};
+            std::snprintf(email, sizeof(email), "big%u@example.com", static_cast<unsigned>(u));
+            std::snprintf(ip, sizeof(ip), "10.99.%u.%u", static_cast<unsigned>((u / 200u) + 1u),
+                          static_cast<unsigned>((u % 200u) + 1u));
+            ash_acc_auth_result_t auth{};
+            ASSERT_EQ(register_account(svc, clock, ip, email, ver,
+                                       make_dev("d-big", "Big", "123", "linux"), &auth),
+                      ASH_ACC_OK);
+            ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, false, big_cfg_ct.data(),
+                                                static_cast<uint32_t>(big_cfg_ct.size()), nullptr),
+                      ASH_ACC_OK);
+            ASSERT_EQ(ash_account_sync_seed_cfg(svc, auth.access_token, true, big_cfg_ct.data(),
+                                                static_cast<uint32_t>(big_cfg_ct.size()), nullptr),
+                      ASH_ACC_OK);
+            for (uint32_t k = 0u; k < 250u; ++k) {
+                uint8_t rec[16]{};
+                ash_put_be32(rec, k + 1u);
+                ASSERT_EQ(ash_account_sync_seed_dev(svc, auth.access_token, rec, big_dev_ct.data(),
+                                                    static_cast<uint16_t>(big_dev_ct.size()), nullptr, nullptr),
+                          ASH_ACC_OK);
+            }
+        }
+        ASSERT_TRUE(ash_account_flush(svc));
+        const uint64_t disk_total = total_db_disk_bytes(big_file);
+        EXPECT_GT(disk_total, 256ULL * 1024ULL * 1024ULL);
+        EXPECT_EQ(db_metrics(svc).bytes, disk_total);
+        EXPECT_EQ(db_metrics(svc).failures, 0u);
+        ash_account_destroy(svc);
+    }
+
+    {
+        ash_account_svc_t *svc2 = ash_account_create(&cfg);
+        ASSERT_NE(svc2, nullptr);
+        EXPECT_GT(db_metrics(svc2).bytes, 256ULL * 1024ULL * 1024ULL);
+        ash_acc_auth_result_t auth{};
+        ash_acc_err_detail_t detail{};
+        const ash_acc_device_input_t d_big2 = make_dev("d-big2", "Big2", "123", "linux");
+        EXPECT_EQ(ash_account_login(svc2, "198.51.100.88", "big259@example.com", ver,
+                                    &d_big2, true, &auth, &detail),
+                  ASH_ACC_OK);
+        ash_account_destroy(svc2);
+    }
+
+    remove_db_store(big_file);
 }
