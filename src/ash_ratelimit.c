@@ -202,6 +202,11 @@ bool ash_ip_guard_init(ash_ip_guard_t *g, uint32_t total_sets_pow2,
     return true;
 }
 
+void ash_ip_guard_set_audit(ash_ip_guard_t *g, ash_audit_logger_t *log) {
+    if (g == NULL) return;
+    g->audit_log = log;
+}
+
 void ash_ip_guard_destroy(ash_ip_guard_t *g) {
     if (g == NULL) return;
     for (uint32_t i = 0u; i < ASH_GUARD_SHARDS; ++i) {
@@ -332,6 +337,7 @@ void ash_ip_guard_add_strike(ash_ip_guard_t *g, const ash_ep_t *src, uint64_t no
     uint64_t tag = hash_ip_prefix(g->sip_key, src, V6_SUBNET);
     uint32_t sidx = (uint32_t)(tag & (ASH_GUARD_SHARDS - 1u));
     ash_guard_shard_t *sh = &g->shards[sidx];
+    bool triggered_block = false;
 
     ash_mutex_lock(&sh->mu);
     ash_ip_set_t *set = &sh->sets[(uint32_t)(tag >> 6u) & sh->set_mask];
@@ -340,10 +346,17 @@ void ash_ip_guard_add_strike(ash_ip_guard_t *g, const ash_ep_t *src, uint64_t no
         sl->strikes += 1u;
     }
     if (sl->strikes >= g->max_strikes) {
+        if (sl->block_until_us <= now_us) {
+            triggered_block = true;
+        }
         sl->block_until_us = now_us + g->penalty_us;
         sl->strikes        = 0u;
     }
     ash_mutex_unlock(&sh->mu);
+
+    if (triggered_block && (g->audit_log != NULL)) {
+        ash_audit_log_auth_fail_ep(g->audit_log, "ratelimit", "ip_penalty_blocked", src, NULL, NULL);
+    }
 }
 
 size_t ash_ip_guard_memory_bytes(const ash_ip_guard_t *g) {

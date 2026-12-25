@@ -47,6 +47,7 @@ add_library(ash_core STATIC
   src/ash_platform.c
   src/ash_crypto.c
   src/ash_wire.c
+  src/ash_audit.c
   src/ash_ratelimit.c
   src/ash_registry.c
   src/ash_relay.c
@@ -148,9 +149,12 @@ if(ASH_HAVE_GTEST)
     tests/gtest_sync_settings.cpp
     tests/gtest_smtp.cpp
     tests/gtest_e2e_server.cpp
+    tests/gtest_audit_log.cpp
   )
+  add_dependencies(ash_gtest ash_server)
   target_link_libraries(ash_gtest PRIVATE GTest::gtest_main ash_core)
   target_compile_options(ash_gtest PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${ASH_WARN}>")
+  target_compile_definitions(ash_gtest PRIVATE "ASH_SERVER_BIN=\"$<TARGET_FILE:ash_server>\"")
   gtest_discover_tests(ash_gtest DISCOVERY_MODE PRE_TEST)
 else()
   message(WARNING "GoogleTest not found: ash_gtest will not be built")

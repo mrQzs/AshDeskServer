@@ -1,6 +1,7 @@
 #ifndef ASH_RATELIMIT_H
 #define ASH_RATELIMIT_H
 
+#include "ash_audit.h"
 #include "ash_common.h"
 #include "ash_wire.h"
 
@@ -68,12 +69,14 @@ typedef struct {
     uint16_t          max_pins_per_day;  /* 0 = no allowance check; set after init */
     uint64_t          penalty_us;
     ash_guard_shard_t shards[ASH_GUARD_SHARDS];
+    ash_audit_logger_t *audit_log;
     ash_atomic_u64    dropped_rate;
     ash_atomic_u64    dropped_penalty;
 } ash_ip_guard_t;
 
 bool ash_ip_guard_init(ash_ip_guard_t *g, uint32_t total_sets_pow2,
                        uint16_t max_sig_per_sec, uint16_t max_strikes, uint64_t penalty_us);
+void ash_ip_guard_set_audit(ash_ip_guard_t *g, ash_audit_logger_t *log);
 void ash_ip_guard_destroy(ash_ip_guard_t *g);
 bool ash_ip_guard_allow_sig(ash_ip_guard_t *g, const ash_ep_t *src, uint64_t now_us);
 bool ash_ip_guard_is_blocked(ash_ip_guard_t *g, const ash_ep_t *src, uint64_t now_us);

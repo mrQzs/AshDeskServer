@@ -2,6 +2,7 @@
 #define ASH_HTTP_ACCOUNT_H
 
 #include "ash_account.h"
+#include "ash_audit.h"
 #include "ash_common.h"
 
 #ifdef __cplusplus
@@ -20,6 +21,7 @@ typedef struct {
     const char        *terms_url;            /* Optional; defaults to "/terms" */
     const char        *privacy_url;          /* Optional; defaults to "/privacy" */
     uint32_t           request_deadline_ms;  /* Whole-request read deadline (headers + body); 0 = 30000 */
+    ash_audit_logger_t *audit_log;           /* Optional non-owning structured auth-failure audit logger */
 } ash_http_account_cfg_t;
 
 typedef struct ash_http_account_s ash_http_account_t;

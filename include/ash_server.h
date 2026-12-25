@@ -2,6 +2,7 @@
 #define ASH_SERVER_H
 
 #include "ash_account.h"
+#include "ash_audit.h"
 #include "ash_common.h"
 #include "ash_ratelimit.h"
 #include "ash_registry.h"
@@ -98,6 +99,9 @@ typedef struct {
     bool                account_trust_loopback_proxy;
     ash_acc_otp_cb_fn   account_on_otp_cb;
     void               *account_on_otp_ctx;
+
+    /* Structured Auth-Failure Audit Log */
+    const char         *audit_log_path;   /* NULL / "-" / "stderr" => stderr */
 } ash_server_cfg_t;
 
 typedef struct ash_server_s ash_server_t;
