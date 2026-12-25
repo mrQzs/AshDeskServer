@@ -171,6 +171,7 @@ WebSocket（TCP 443 / `--ws-port`）的反代配置见 README §6；服务端对
 | `--smtp-ca <PEM文件>` | 无 | SMTP TLS 自定义 CA 根证书 PEM 文件 |
 | `--smtp-insecure` | 关 | 跳过 SMTP TLS 证书与主机名校验（仅限测试，不安全） |
 | `--terms-url` / `--privacy-url` | `/terms` / `/privacy` | `GET /api/v1/account/meta` 返回的协议链接。内置的 `/terms`、`/privacy` 只是一句话的占位页，正式环境请指到自己的页面 |
+| `--audit-log <文件>` | 输出到 `stderr` | 结构化认证失败审计日志文件路径（设为 `-` 或 `stderr` 时写标准错误；指定显式文件路径若无法打开则快速失败退出） |
 | `--stats-interval <秒>` | 10 | 控制台统计行周期（`[运行统计] RSS=… CPU=…`），0 = 关闭 |
 
 启动失败时打印 `AshDeskServer 启动失败（请检查端口 N / TCP M 是否被占用或权限不足）` 并以退出码 1 结束。**这条提示对多种原因通用**（端口被占、权限不足、`accounts.db` 损坏等），见第 12 节。
@@ -311,6 +312,21 @@ Prometheus 抓取示例（通用写法，未接真实 Prometheus 验证）：
 scrape_configs:
   - job_name: ashdesk
     static_configs: [{ targets: ["127.0.0.1:18388"] }]
+```
+
+**认证失败审计日志（Fail2ban / CrowdSec 对接）**
+
+启用 `--audit-log /var/log/ashdesk/auth_audit.log` 后（不传或传 `-` / `stderr` 时输出到标准错误），`ratelimit`、`signaling`、`relay` 与 `account_http` 的认证失败事件均以单行结构化格式写入，并对账号与设备 ID 自动脱敏、剔除控制字符防日志注入：
+
+```text
+2026-12-25T00:15:30.123Z AUTH_FAIL component=account_http reason=invalid_credentials ip=203.0.113.10 account=a***e@example.com device=de***01
+```
+
+Fail2ban `failregex` 示例（无需额外解析器，同时兼容 CrowdSec grok 抽取 `ip=<HOST>`）：
+
+```ini
+[Definition]
+failregex = ^\S+ AUTH_FAIL component=\S+ reason=\S+ ip=<HOST>\b
 ```
 
 ## 11. 备份与恢复

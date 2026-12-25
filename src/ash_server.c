@@ -84,6 +84,7 @@ struct ash_server_s {
     bool              has_cookies;
     bool              has_registry;
     bool              has_relay;
+    bool              has_audit;
     bool              has_server_key;
     uint8_t           server_pub[ASH_ED25519_PUB_LEN];
     uint8_t           server_sec[ASH_ED25519_SEC_LEN];
@@ -91,6 +92,7 @@ struct ash_server_s {
     ash_relay_table_t relay;
     ash_ip_guard_t    guard;
     ash_cookie_jar_t  cookies;
+    ash_audit_logger_t audit_log;
 
     ash_atomic_u64    unauth_sig_win_us;
     ash_atomic_u64    unauth_sig_cnt;
@@ -552,11 +554,13 @@ static void handle_relays_req(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_
     uint32_t th = 0u, tc = 0u;
     if ((m1->sess == 0u) || ((m1->sess & 0x80000000u) != 0u) || (m1->tok == 0u)) {
         ash_ip_guard_add_strike(&srv->guard, from, now_us);
+        ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "relays_req_bad_token", from, NULL, m1->name);
         return;
     }
     ash_derive_sess_tokens(srv->cfg.cluster_secret, m1->sess, &th, &tc);
     if ((m1->tok != th) && (m1->tok != tc)) {
         ash_ip_guard_add_strike(&srv->guard, from, now_us);
+        ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "relays_req_bad_token", from, NULL, m1->name);
         return;
     }
 
@@ -625,6 +629,7 @@ static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t 
         if (!ok) {
             /* A wrong tag is a violation; a missing one below is not (an old client talking to a --require-key server) */
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "skey_tag_invalid", from, NULL, m1->name);
             ash_rdv1_msg_t bk;
             memset(&bk, 0, sizeof(bk));
             bk.type = (uint8_t)ASH_RDV1_BAD_KEY;
@@ -637,6 +642,7 @@ static bool rdv1_check_skey(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t 
         return true;
     }
     if (srv->has_server_key && srv->cfg.require_server_key) {
+        ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "skey_missing", from, NULL, m1->name);
         ash_rdv1_msg_t bk;
         memset(&bk, 0, sizeof(bk));
         bk.type = (uint8_t)ASH_RDV1_BAD_KEY;
@@ -714,12 +720,14 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         ash_msg_relay_bind_t bm;
         if (!ash_parse_relay_bind(pkt, len, &bm)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "relay", "relay_ticket_invalid", from, NULL, NULL);
             return;
         }
         ash_msg_relay_bind_ok_t ok_msg;
         if (!ash_relay_bind_ticket(&srv->relay, &bm, from, tcp_conn_id,
                                    now_us, (uint32_t)(now_wall_ms / 1000ULL), &ok_msg)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "relay", "relay_ticket_invalid", from, NULL, NULL);
         }
         size_t rl = ash_build_relay_bind_ok(rsp, sizeof(rsp), &ok_msg);
         send_reply(srv, udp_fd, txq, tcp_conn_id, from, rsp, rl);
@@ -755,6 +763,7 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         ash_msg_node_hb_t hb;
         if (!ash_parse_node_hb(pkt, len, srv->cfg.cluster_secret, &hb)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "node_hb_bad_hmac", from, NULL, NULL);
             return;
         }
         /* A relay node started without --public-udp announces only its port: take the address it sends from */
@@ -817,7 +826,11 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                     ans.type = (uint8_t)ASH_RDV1_REG_TAKEN;
                     memcpy(ans.name, m1.name, sizeof(ans.name));
                 } else if (nr != ASH_NUMBER_REGISTERED) {
-                    if (nr == ASH_NUMBER_BAD_PROOF) ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                    if (nr == ASH_NUMBER_BAD_PROOF) {
+                        ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                        ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "reg_number_bad_proof",
+                                                   from, NULL, m1.name);
+                    }
                     return;
                 }
                 if (ans.type != 0u) {
@@ -828,7 +841,11 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                 ash_status_t st = ash_registry_on_reg_v1(&srv->registry, &m1, from, tcp_conn_id,
                                                          now_us, &addr_changed);
                 if (st != ASH_STATUS_OK) {
-                    if (st == ASH_STATUS_AUTH_FAILED) ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                    if (st == ASH_STATUS_AUTH_FAILED) {
+                        ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                        ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "reg_v1_auth_failed",
+                                                   from, NULL, m1.name);
+                    }
                     return;
                 }
             }
@@ -858,6 +875,8 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         if (m1.type == (uint8_t)ASH_RDV1_WOL_REG) {
             if (!ash_registry_on_wol_reg(&srv->registry, &m1, from, tcp_conn_id, now_us)) {
                 ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "wol_reg_auth_failed",
+                                           from, NULL, m1.name);
                 return;
             }
             ash_rdv1_msg_t ok;
@@ -873,6 +892,8 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
             ash_wol_status_t wst = ash_registry_handle_wol(&srv->registry, &m1, now_us, peers, &peer_cnt);
             if (wst == ASH_WOL_DISABLED_OR_UNAUTH) {
                 ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "wol_req_unauth",
+                                           from, NULL, m1.name);
             } else if (wst == ASH_WOL_DISPATCHED) {
                 ash_rdv1_msg_t push;
                 memset(&push, 0, sizeof(push));
@@ -991,6 +1012,8 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
                                                  now_us, now_wall_ms, &assigned_tier);
         if (st == ASH_STATUS_AUTH_FAILED) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "reg_v2_auth_failed",
+                                       from, NULL, reg2.name);
         } else if ((st == ASH_STATUS_OK) && srv->has_relay) {
             ash_relay_on_host_rebind(&srv->relay, reg2.name, from, tcp_conn_id, now_us);
         }
@@ -1010,9 +1033,14 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
     /* 5. v2 Graceful Unregister (ASH_MSG_UNREG_V2) */
     if (mtype == (uint8_t)ASH_MSG_UNREG_V2) {
         ash_msg_unreg_v2_t unreg;
-        if (!ash_parse_unreg_v2(pkt, len, &unreg) ||
-            !ash_registry_on_unreg_v2(&srv->registry, &unreg, now_wall_ms)) {
+        if (!ash_parse_unreg_v2(pkt, len, &unreg)) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "unreg_v2_auth_failed",
+                                       from, NULL, NULL);
+        } else if (!ash_registry_on_unreg_v2(&srv->registry, &unreg, now_wall_ms)) {
+            ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "unreg_v2_auth_failed",
+                                       from, NULL, unreg.name);
         }
         return;
     }
@@ -1039,6 +1067,8 @@ static void handle_signaling(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t
         if (lk.has_license) {
             if (!ash_license_verify(srv->cfg.license_secret, lk.license, NULL, now_wall_ms, &cli_lic)) {
                 ash_ip_guard_add_strike(&srv->guard, from, now_us);
+                ash_audit_log_auth_fail_ep(&srv->audit_log, "signaling", "license_invalid",
+                                           from, NULL, lk.name);
                 return;
             }
             p_cli_lic = &cli_lic;
@@ -1177,6 +1207,7 @@ static void dispatch_packet(ash_server_t *srv, ash_sock_t udp_fd, ash_udp_txq_t 
             (void)tcp_send_framed(srv, rt.dst_tcp_conn, pkt, len);
         } else if (rt.bad_token) {
             ash_ip_guard_add_strike(&srv->guard, from, now_us);
+            ash_audit_log_auth_fail_ep(&srv->audit_log, "relay", "relay_bad_token", from, NULL, NULL);
         }
         return;
     }
@@ -2039,6 +2070,17 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
     srv->guard.max_pins_per_day = cfg->ip_new_numbers_per_day;
     srv->has_guard = true;
 
+    const char *apath = cfg->audit_log_path;
+    bool explicit_audit_file = (apath != NULL) && (apath[0] != '\0') &&
+                               (strcmp(apath, "-") != 0) && (strcmp(apath, "stderr") != 0);
+    bool audit_ok = ash_audit_init(&srv->audit_log, explicit_audit_file ? apath : NULL);
+    srv->has_audit = true;
+    if (explicit_audit_file && !audit_ok) {
+        ash_server_destroy(srv);
+        return NULL;
+    }
+    ash_ip_guard_set_audit(&srv->guard, &srv->audit_log);
+
     if (!ash_cookie_jar_init(&srv->cookies, 30000000ULL)) {
         ash_server_destroy(srv);
         return NULL;
@@ -2237,6 +2279,7 @@ ash_server_t *ash_server_create(const ash_server_cfg_t *cfg) {
         hcfg.acc_svc              = srv->acc_svc;
         hcfg.terms_url            = cfg->terms_url;
         hcfg.privacy_url          = cfg->privacy_url;
+        hcfg.audit_log            = &srv->audit_log;
 
         srv->acc_http = ash_http_account_start(&hcfg);
         if (srv->acc_http == NULL) {
@@ -2344,6 +2387,7 @@ void ash_server_destroy(ash_server_t *srv) {
     if (srv->has_relay)    ash_relay_destroy(&srv->relay);
     if (srv->has_guard)    ash_ip_guard_destroy(&srv->guard);
     if (srv->has_cookies)  ash_cookie_jar_destroy(&srv->cookies);
+    if (srv->has_audit)    ash_audit_destroy(&srv->audit_log);
     ash_secure_zero(srv, sizeof(*srv));
     free(srv);
 }

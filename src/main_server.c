@@ -141,6 +141,7 @@ static void print_usage(void) {
         "  --smtp-insecure              跳过 SMTP TLS 证书与主机名校验（仅限测试，不安全）\n"
         "  --terms-url <URL>            /api/v1/account/meta 返回的用户协议链接\n"
         "  --privacy-url <URL>          /api/v1/account/meta 返回的隐私政策链接\n"
+        "  --audit-log <文件>           结构化认证失败审计日志路径（默认输出至 stderr）\n"
         "  --stats-interval <秒>        控制台统计输出周期（默认 10，0=关闭）\n",
         stderr
     );
@@ -295,6 +296,9 @@ static bool parse_cli(int argc, char **argv, ash_server_cfg_t *cfg, uint32_t *ou
             cfg->terms_url = v;
         } else if (strcmp(a, "--privacy-url") == 0) {
             cfg->privacy_url = v;
+        } else if (strcmp(a, "--audit-log") == 0) {
+            if (v[0] == '\0') return false;
+            cfg->audit_log_path = v;
         } else if (strcmp(a, "--stats-interval") == 0) {
             if (!parse_u32_strict(v, out_stats_sec)) return false;
         } else {

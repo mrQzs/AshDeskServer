@@ -612,6 +612,7 @@ static size_t jobj_get(const jdoc_t *d, size_t obj_idx, const char *key) {
 }
 
 static const char *jobj_get_str(const jdoc_t *d, size_t obj_idx, const char *key) {
+    if ((d == NULL) || (d->nodes == NULL)) return NULL;
     size_t idx = jobj_get(d, obj_idx, key);
     if ((idx == SIZE_MAX) || (d->nodes[idx].type != J_STR)) return NULL;
     return d->str_arena + d->nodes[idx].str_off;
@@ -1123,6 +1124,55 @@ static void append_sync_cfg_view_json(hbuf_t *b, const ash_sync_cfg_view_t *v) {
     hbuf_puts(b, "}");
 }
 
+static void copy_jstr(const jdoc_t *d, size_t obj_idx, const char *key, char *out, size_t cap) {
+    if ((out == NULL) || (cap == 0u)) return;
+    out[0] = '\0';
+    const char *s = jobj_get_str(d, obj_idx, key);
+    if (s != NULL) {
+        snprintf(out, cap, "%s", s);
+    }
+}
+
+static void audit_acc_reason(const ash_http_account_t *srv,
+                             const char *reason,
+                             const char *client_ip,
+                             const char *account,
+                             const char *device) {
+    if ((srv != NULL) && (srv->cfg.audit_log != NULL)) {
+        ash_audit_log_auth_fail(srv->cfg.audit_log, "account_http", reason,
+                                client_ip, account, device);
+    }
+}
+
+static const char *acc_err_audit_reason(ash_acc_err_t err) {
+    switch (err) {
+    case ASH_ACC_ERR_INVALID_CREDENTIALS:    return "invalid_credentials";
+    case ASH_ACC_ERR_CURRENT_PASSWORD_WRONG: return "current_password_wrong";
+    case ASH_ACC_ERR_WRONG_PASSWORD:         return "wrong_password";
+    case ASH_ACC_ERR_OTP_INVALID:            return "otp_invalid";
+    case ASH_ACC_ERR_OTP_EXPIRED:            return "otp_expired";
+    case ASH_ACC_ERR_RESET_TICKET_INVALID:   return "reset_ticket_invalid";
+    case ASH_ACC_ERR_PROOF_INVALID:          return "proof_invalid";
+    case ASH_ACC_ERR_TOKEN_EXPIRED:          return "token_expired";
+    case ASH_ACC_ERR_SESSION_REVOKED:        return "session_revoked";
+    case ASH_ACC_ERR_DEVICE_REVOKED:         return "device_revoked";
+    case ASH_ACC_ERR_UNAUTHORIZED:           return "unauthorized";
+    case ASH_ACC_ERR_RATE_LIMITED:           return "rate_limited";
+    default:                                 return NULL;
+    }
+}
+
+static void audit_acc_err(const ash_http_account_t *srv,
+                          ash_acc_err_t err,
+                          const char *client_ip,
+                          const char *account,
+                          const char *device) {
+    const char *reason = acc_err_audit_reason(err);
+    if (reason != NULL) {
+        audit_acc_reason(srv, reason, client_ip, account, device);
+    }
+}
+
 /* ---------------- Route Dispatch ---------------- */
 
 static void handle_account_request(ash_http_account_t *srv,
@@ -1158,6 +1208,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(env);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1297,6 +1348,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_secure_zero(proof_hmac, sizeof(proof_hmac));
 
         if (bad_proof_fmt) {
+            audit_acc_reason(srv, "proof_invalid", client_ip, NULL, NULL);
             send_json_error(sock, 401, "Unauthorized", "proof_invalid", "Invalid secrets proof", NULL);
             return;
         }
@@ -1316,6 +1368,7 @@ static void handle_account_request(ash_http_account_t *srv,
             return;
         }
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1332,6 +1385,7 @@ static void handle_account_request(ash_http_account_t *srv,
         jdoc_t sdoc = { 0 };
         if ((body_len == 0u) || !jdoc_parse(&sdoc, body, body_len) || (sdoc.nodes[0].type != J_OBJ)) {
             jdoc_free(&sdoc);
+            audit_acc_reason(srv, "wrong_password", client_ip, NULL, NULL);
             send_json_error(sock, 401, "Unauthorized", "wrong_password", "Account password required", NULL);
             return;
         }
@@ -1341,6 +1395,7 @@ static void handle_account_request(ash_http_account_t *srv,
         jdoc_free(&sdoc);
         if (!ok) {
             ash_secure_zero(verifier, sizeof(verifier));
+            audit_acc_reason(srv, "wrong_password", client_ip, NULL, NULL);
             send_json_error(sock, 401, "Unauthorized", "wrong_password", "Wrong account password", NULL);
             return;
         }
@@ -1348,6 +1403,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_acc_err_t err = ash_account_clear_secrets(srv->cfg.acc_svc, client_ip, bearer, verifier, &detail);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1392,6 +1448,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(items);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1490,6 +1547,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(res);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1546,6 +1604,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(items);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1648,6 +1707,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(res);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1693,6 +1753,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(view);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1783,6 +1844,7 @@ static void handle_account_request(ash_http_account_t *srv,
         }
         if (err != ASH_ACC_OK) {
             free(res);
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1921,6 +1983,7 @@ static void handle_account_request(ash_http_account_t *srv,
             return;
         }
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1975,6 +2038,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_acc_err_t err = ash_account_list_devices(srv->cfg.acc_svc, bearer, stack_devs, ASH_ACC_MAX_DEVICES,
                                                      &cnt, &detail);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -1989,6 +2053,7 @@ static void handle_account_request(ash_http_account_t *srv,
             err = ash_account_list_devices(srv->cfg.acc_svc, bearer, dyn_devs, cap, &cnt2, &detail);
             if (err != ASH_ACC_OK) {
                 free(dyn_devs);
+                audit_acc_err(srv, err, client_ip, NULL, NULL);
                 send_acc_error(sock, err, &detail);
                 return;
             }
@@ -2029,6 +2094,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_acc_err_detail_t detail = { 0 };
         ash_acc_err_t err = ash_account_remove_device(srv->cfg.acc_svc, bearer, target_id, &detail);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2063,6 +2129,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_acc_err_t err = ash_account_logout(srv->cfg.acc_svc, bearer, ref_tok, &detail);
         jdoc_free(&doc);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2074,6 +2141,8 @@ static void handle_account_request(ash_http_account_t *srv,
     if (strcmp(path, "/api/v1/account/send-code") == 0) {
         const char *email = jobj_get_str(&doc, 0u, "email");
         const char *purp  = jobj_get_str(&doc, 0u, "purpose");
+        char email_copy[ASH_ACC_EMAIL_MAX] = { 0 };
+        copy_jstr(&doc, 0u, "email", email_copy, sizeof(email_copy));
         ash_acc_otp_purpose_t purpose = ASH_ACC_PURPOSE_REGISTER;
         bool valid_purp = false;
         if (purp != NULL) {
@@ -2092,6 +2161,7 @@ static void handle_account_request(ash_http_account_t *srv,
             : ASH_ACC_ERR_INVALID_ARG;
         jdoc_free(&doc);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, email_copy, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2108,11 +2178,14 @@ static void handle_account_request(ash_http_account_t *srv,
 
     if (strcmp(path, "/api/v1/account/prelogin") == 0) {
         const char *email = jobj_get_str(&doc, 0u, "email");
+        char email_copy[ASH_ACC_EMAIL_MAX] = { 0 };
+        copy_jstr(&doc, 0u, "email", email_copy, sizeof(email_copy));
         ash_acc_kdf_t kdf = { 0 };
         ash_acc_err_detail_t detail = { 0 };
         ash_acc_err_t err = ash_account_prelogin(srv->cfg.acc_svc, email, &kdf, &detail);
         jdoc_free(&doc);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, email_copy, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2139,6 +2212,8 @@ static void handle_account_request(ash_http_account_t *srv,
         bool keep           = jobj_get_bool(&doc, 0u, "keep_signed_in", true);
         uint32_t epoch      = 1u;
         (void)jobj_get_u32(&doc, 0u, "cfg_key_epoch", &epoch);
+        char email_copy[ASH_ACC_EMAIL_MAX] = { 0 };
+        copy_jstr(&doc, 0u, "email", email_copy, sizeof(email_copy));
 
         ash_acc_kdf_t kdf;
         ash_acc_device_input_t dev;
@@ -2169,6 +2244,7 @@ static void handle_account_request(ash_http_account_t *srv,
         jdoc_free(&doc);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, email_copy, dev.device_id);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2184,6 +2260,8 @@ static void handle_account_request(ash_http_account_t *srv,
         const char *email   = jobj_get_str(&doc, 0u, "email");
         const char *ver_b64 = jobj_get_str(&doc, 0u, "auth_verifier");
         bool keep           = jobj_get_bool(&doc, 0u, "keep_signed_in", true);
+        char email_copy[ASH_ACC_EMAIL_MAX] = { 0 };
+        copy_jstr(&doc, 0u, "email", email_copy, sizeof(email_copy));
         ash_acc_device_input_t dev;
         memset(&dev, 0, sizeof(dev));
         uint8_t verifier[ASH_ACC_VERIFIER_LEN];
@@ -2204,6 +2282,7 @@ static void handle_account_request(ash_http_account_t *srv,
         jdoc_free(&doc);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, email_copy, dev.device_id);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2223,6 +2302,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_acc_err_t err = ash_account_refresh_token(srv->cfg.acc_svc, ref_tok, new_acc, new_ref, &detail);
         jdoc_free(&doc);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2242,11 +2322,14 @@ static void handle_account_request(ash_http_account_t *srv,
     if (strcmp(path, "/api/v1/account/reset-password/verify") == 0) {
         const char *email = jobj_get_str(&doc, 0u, "email");
         const char *code  = jobj_get_str(&doc, 0u, "code");
+        char email_copy[ASH_ACC_EMAIL_MAX] = { 0 };
+        copy_jstr(&doc, 0u, "email", email_copy, sizeof(email_copy));
         char ticket[ASH_ACC_TOKEN_STR_MAX] = { 0 };
         ash_acc_err_detail_t detail = { 0 };
         ash_acc_err_t err = ash_account_reset_verify(srv->cfg.acc_svc, client_ip, email, code, ticket, &detail);
         jdoc_free(&doc);
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, email_copy, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2267,6 +2350,8 @@ static void handle_account_request(ash_http_account_t *srv,
         const char *env_b64 = jobj_get_str(&doc, 0u, "cfg_key_envelope");
         bool replaces       = jobj_get_bool(&doc, 0u, "replaces_cfg_key", true);
         bool keep           = jobj_get_bool(&doc, 0u, "keep_signed_in", true);
+        char email_copy[ASH_ACC_EMAIL_MAX] = { 0 };
+        copy_jstr(&doc, 0u, "email", email_copy, sizeof(email_copy));
 
         ash_acc_kdf_t kdf;
         ash_acc_device_input_t dev;
@@ -2297,6 +2382,7 @@ static void handle_account_request(ash_http_account_t *srv,
         jdoc_free(&doc);
         ash_secure_zero(verifier, sizeof(verifier));
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, email_copy, dev.device_id);
             send_acc_error(sock, err, &detail);
             return;
         }
@@ -2339,6 +2425,7 @@ static void handle_account_request(ash_http_account_t *srv,
         ash_secure_zero(ver_old, sizeof(ver_old));
         ash_secure_zero(ver_new, sizeof(ver_new));
         if (err != ASH_ACC_OK) {
+            audit_acc_err(srv, err, client_ip, NULL, NULL);
             send_acc_error(sock, err, &detail);
             return;
         }
